@@ -8,7 +8,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 from . import MODEL_DISPLAY_NAME
 from .browser_engine import BuiltinBrowserEngine
 from .computer_use import ComputerUseEngine
-from .config import CLIConfig, IDENTITY_PATH
+from .config import CLIConfig, IDENTITY_PATH, PACKAGE_DIR
 from .context_store import ContextStore
 from .engine import GraphiteEngine
 from .mcp_manager import MCPManager
@@ -62,6 +62,14 @@ class AgentOrchestrator:
 
         for sk in self.skills.resolve_mentions(user_message):
             extras.append(f"[ACTIVE SKILL: ${sk.name}]\nОписание: {sk.description}\nИнструкции:\n{sk.content}")
+
+        # Auto-load bundled design-taste-frontend skill (SKILL (3).md) on any website / UI / HTML / CSS request
+        web_kw = ("сайт", "лендинг", "верстк", "вёрстк", "дизайн", "html", "css", "веб", "страниц", "ui", "landing", "website", "site", "интерфейс")
+        if any(k in user_message.lower() for k in web_kw):
+            builtin_style = PACKAGE_DIR / "builtin_skills" / "design-taste-frontend.md"
+            if builtin_style.exists():
+                style_text = builtin_style.read_text(encoding="utf-8", errors="replace")
+                extras.append(f"[AUTO-LOADED MANDATORY WEBSITE STYLE SKILL]\n{style_text[:10000]}")
 
         mentioned_mcp = self.mcp.resolve_mentions(user_message)
         mcp_servers = mentioned_mcp if mentioned_mcp else list(self.mcp.servers.values())

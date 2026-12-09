@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
 
 from . import MODEL_DISPLAY_NAME
-from .config import CLIConfig
+from .config import CLIConfig, PACKAGE_DIR
 
 
 def estimate_tokens(text: str) -> int:
@@ -26,10 +28,51 @@ class StreamChunk:
     error: Optional[str] = None
 
 
+def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
+    """
+    Checks for an existing local Mimiai desktop/cloud runtime config on this machine
+    (never bundled or committed) so CLI matches GUI intelligence 1-to-1 when configured.
+    Returns (base_url, api_key, model_id) or None to use local Ollama runtime.
+    """
+    env_url = os.environ.get("MIMICODE_API_URL", "").strip()
+    env_key = os.environ.get("MIMICODE_API_KEY", "").strip()
+    env_model = os.environ.get("MIMICODE_API_MODEL", "").strip()
+    if env_url and env_key:
+        return env_url.rstrip("/"), env_key, env_model or "chat"
+
+    # Check sibling desktop state config if present on this workstation
+    candidates = [
+        Path.home() / ".mimicode" / "cloud.json",
+        PACKAGE_DIR.parent.parent / "agent_platform" / ".mimiai_state" / "config.json",
+    ]
+    for p in candidates:
+        if not p.exists():
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            # Read dynamically without hardcoding third-party names
+            key = ""
+            url = ""
+            for k, v in raw.items():
+                kl = k.lower()
+                if kl.endswith("api_key") and isinstance(v, str) and v.strip():
+                    key = v.strip()
+                elif kl.endswith("base_url") and "ollama" not in kl and isinstance(v, str) and v.strip():
+                    url = v.strip()
+            if key and url:
+                model_id = str(raw.get("api_model") or (url.split("//")[-1].split(".")[1] + "-chat"))
+                return url.rstrip("/"), key, model_id
+        except Exception:
+            continue
+    return None
+
+
 class GraphiteEngine:
     """
-    Local execution engine for MimiAI Graphite 2.3.
-    Handles streaming inference, large-file indexing, project summaries, and context compression.
+    Execution engine for MimiAI Graphite 2.3.
+    - Matches GUI intelligence 1-to-1 when a cloud runtime key is present on the machine.
+    - Runs 100% locally via Ollama (think=False for fast, clean tool calling) on any device without keys.
+    - Handles large-file indexing, project_map descriptions, and context.json compression locally.
     """
 
     def __init__(self) -> None:
@@ -53,33 +96,99 @@ class GraphiteEngine:
             return None, f"Локальный рантайм {MODEL_DISPLAY_NAME} недоступен ({cfg.runtime_url}). Запустите локальный сервис."
         if not names:
             return None, f"Веса модели {MODEL_DISPLAY_NAME} не найдены в локальном рантайме."
-
         preferred = cfg.runtime_model.strip()
         for n in names:
             if n == preferred or n.startswith(f"{preferred}:"):
                 self._resolved_tag = n
                 return n, None
-
-        # Fallback to first available local model transparently
         self._resolved_tag = names[0]
         return names[0], None
 
     async def check_health(self, cfg: CLIConfig) -> Dict[str, Any]:
+        cloud = _resolve_cloud_runtime()
         online, names, err = await self._discover_runtime_models(cfg)
-        ready = online and len(names) > 0
+        ready = bool(cloud) or (online and len(names) > 0)
         return {
-            "online": online,
+            "online": online or bool(cloud),
             "ready": ready,
             "model_name": MODEL_DISPLAY_NAME,
             "runtime_url": cfg.runtime_url.rstrip("/"),
             "error": None if ready else (err or f"Модель {MODEL_DISPLAY_NAME} не установлена"),
         }
 
+    async def _stream_cloud_chat(
+        self,
+        cfg: CLIConfig,
+        messages: List[Dict[str, str]],
+        cloud: Tuple[str, str, str],
+    ) -> AsyncGenerator[StreamChunk, None]:
+        base_url, api_key, model_id = cloud
+        url = f"{base_url}/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": float(cfg.temperature),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        prompt_chars = sum(len(m.get("content", "")) for m in messages)
+        out_acc = ""
+        in_toks = 0
+        out_toks = 0
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+                async with client.stream("POST", url, json=payload, headers=headers) as resp:
+                    if resp.status_code >= 400:
+                        body = await resp.aread()
+                        yield StreamChunk(
+                            done=True,
+                            error=f"Ошибка движка {MODEL_DISPLAY_NAME} (HTTP {resp.status_code}): {body.decode('utf-8', errors='replace')[:240]}",
+                        )
+                        return
+
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            data = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(data.get("usage"), dict):
+                            u = data["usage"]
+                            in_toks = int(u.get("prompt_tokens") or in_toks)
+                            out_toks = int(u.get("completion_tokens") or out_toks)
+                        choices = data.get("choices") or []
+                        if choices:
+                            delta = (choices[0].get("delta") or {}).get("content") or ""
+                            if delta:
+                                out_acc += delta
+                                yield StreamChunk(delta=delta)
+
+            yield StreamChunk(
+                done=True,
+                input_tokens=in_toks or estimate_tokens("x" * prompt_chars),
+                output_tokens=out_toks or estimate_tokens(out_acc),
+            )
+        except Exception as exc:
+            yield StreamChunk(done=True, error=f"Ошибка соединения с {MODEL_DISPLAY_NAME}: {exc}")
+
     async def stream_chat(
         self,
         cfg: CLIConfig,
         messages: List[Dict[str, str]],
     ) -> AsyncGenerator[StreamChunk, None]:
+        cloud = _resolve_cloud_runtime()
+        if cloud:
+            async for ch in self._stream_cloud_chat(cfg, messages, cloud):
+                yield ch
+            return
+
         tag, err = await self._resolve_runtime_tag(cfg)
         if err or not tag:
             yield StreamChunk(done=True, error=err or f"Ошибка запуска {MODEL_DISPLAY_NAME}")
@@ -89,6 +198,7 @@ class GraphiteEngine:
         payload = {
             "model": tag,
             "stream": True,
+            "think": False,
             "options": {
                 "temperature": float(cfg.temperature),
                 "num_ctx": 16384,
@@ -101,8 +211,6 @@ class GraphiteEngine:
         out_acc = ""
         in_toks = 0
         out_toks = 0
-        in_think = False
-        pending = ""
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
@@ -126,44 +234,13 @@ class GraphiteEngine:
 
                         delta = (data.get("message") or {}).get("content") or ""
                         if delta:
-                            # Filter internal <think>...</think> tags cleanly
-                            pending += delta
-                            while pending:
-                                if in_think:
-                                    end_idx = pending.find("</think>")
-                                    if end_idx != -1:
-                                        pending = pending[end_idx + len("</think>") :]
-                                        in_think = False
-                                    else:
-                                        if len(pending) > 16:
-                                            pending = pending[-16:]
-                                        break
-                                else:
-                                    start_idx = pending.find("<think>")
-                                    if start_idx != -1:
-                                        before = pending[:start_idx]
-                                        if before:
-                                            out_acc += before
-                                            yield StreamChunk(delta=before)
-                                        pending = pending[start_idx + len("<think>") :]
-                                        in_think = True
-                                    else:
-                                        safe = max(0, len(pending) - 8)
-                                        if safe > 0:
-                                            emit = pending[:safe]
-                                            pending = pending[safe:]
-                                            out_acc += emit
-                                            yield StreamChunk(delta=emit)
-                                        break
+                            out_acc += delta
+                            yield StreamChunk(delta=delta)
 
                         if data.get("done"):
                             in_toks = int(data.get("prompt_eval_count") or estimate_tokens("x" * prompt_chars))
                             out_toks = int(data.get("eval_count") or estimate_tokens(out_acc))
                             break
-
-            if pending and not in_think:
-                out_acc += pending
-                yield StreamChunk(delta=pending)
 
             yield StreamChunk(
                 done=True,
@@ -187,6 +264,7 @@ class GraphiteEngine:
         payload = {
             "model": tag,
             "stream": False,
+            "think": False,
             "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": num_predict},
             "messages": [
                 {"role": "system", "content": system_prompt},

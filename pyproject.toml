@@ -25,4 +25,4 @@ where = ["."]
 include = ["mimicode*"]
 
 [tool.setuptools.package-data]
-mimicode = ["identity.md"]
+mimicode = ["identity.md", "builtin_skills/*.md"]
