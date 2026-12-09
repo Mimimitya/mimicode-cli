@@ -131,6 +131,86 @@ def pick_folder_native_os(initial_dir: Path) -> Optional[Path]:
     return None
 
 
+def copy_text_to_clipboard(text: str) -> bool:
+    """Copies text to the OS clipboard on Windows, macOS, and Linux."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
+            return True
+        if sys.platform == "darwin" and shutil.which("pbcopy"):
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
+            return True
+        for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            if shutil.which(cmd[0]):
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+class CodeBlockWidget(Vertical):
+    """Grey callout code block with a top header bar and a Copy button above the code."""
+
+    DEFAULT_CSS = """
+    CodeBlockWidget {
+        height: auto;
+        background: #1A1A20;
+        margin: 1 4 1 0;
+        padding: 0;
+    }
+    CodeBlockWidget .cb-head {
+        height: 3;
+        background: #25252D;
+        padding: 0 2;
+        align: left middle;
+    }
+    CodeBlockWidget .cb-lang {
+        width: 1fr;
+        color: #A1A1AA;
+        text-style: bold;
+    }
+    CodeBlockWidget .cb-copy {
+        min-width: 10;
+        height: 1;
+        background: #34343E;
+        color: #FFFFFF;
+        border: none;
+        padding: 0 2;
+    }
+    CodeBlockWidget .cb-body {
+        padding: 1 2;
+        background: #1A1A20;
+        color: #E4E4E7;
+    }
+    """
+
+    def __init__(self, code: str, lang: str = "code") -> None:
+        super().__init__()
+        self.code = code
+        self.lang = (lang or "code").strip()
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(classes="cb-head"):
+            yield Static(self.lang, classes="cb-lang")
+            yield Button("Copy", classes="cb-copy")
+        yield Static(
+            Syntax(self.code, self.lang if self.lang != "code" else "text", theme="monokai", word_wrap=True),
+            classes="cb-body",
+        )
+
+    @on(Button.Pressed, ".cb-copy")
+    def _on_copy(self, event: Button.Pressed) -> None:
+        if not copy_text_to_clipboard(self.code):
+            try:
+                self.app.copy_to_clipboard(self.code)
+            except Exception:
+                pass
+        btn = event.button
+        btn.label = "Copied!"
+        self.set_timer(1.5, lambda: setattr(btn, "label", "Copy"))
+
+
 class FolderOnlyTree(DirectoryTree):
     """DirectoryTree showing only folders for clean project selection."""
 
@@ -964,6 +1044,23 @@ class MimiTUIApp(App):
     def action_change_folder(self) -> None:
         self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
 
+    def _mount_answer(self, scroll: VerticalScroll, answer_text: str) -> None:
+        """Mounts answer prose as Markdown and every fenced code block inside a grey CodeBlockWidget with Copy button."""
+        text = str(answer_text or "")
+        pattern = re.compile(r"```([a-zA-Z0-9_-]*)\r?\n(.*?)```", flags=re.DOTALL)
+        pos = 0
+        for m in pattern.finditer(text):
+            before = text[pos : m.start()].strip()
+            if before:
+                scroll.mount(Markdown(before, classes="msg-answer"))
+            lang = m.group(1) or "code"
+            code = m.group(2).rstrip("\r\n")
+            scroll.mount(CodeBlockWidget(code=code, lang=lang))
+            pos = m.end()
+        tail = text[pos:].strip()
+        if tail:
+            scroll.mount(Markdown(tail, classes="msg-answer"))
+
     @work(exclusive=True)
     async def _resume_chat(self, chat_id: str) -> None:
         sess = self.chat_store.get(chat_id)
@@ -983,7 +1080,7 @@ class MimiTUIApp(App):
                 if m.get("plan") and self.cfg.show_plan:
                     scroll.mount(Static(f"ПЛАН\n{m['plan']}", classes="msg-plan"))
                 if m.get("answer"):
-                    scroll.mount(Markdown(m["answer"], classes="msg-answer"))
+                    self._mount_answer(scroll, m["answer"])
                 meta_parts = []
                 if m.get("elapsed_sec") and self.cfg.show_timing:
                     meta_parts.append(f"Думал {float(m['elapsed_sec']):.1f} сек")
@@ -1326,7 +1423,7 @@ class MimiTUIApp(App):
                     recorded_answer = ev.get("answer") or ""
                     recorded_modified = ev.get("modified_files") or []
                     recorded_elapsed = float(elapsed)
-                    scroll.mount(Markdown(recorded_answer, classes="msg-answer"))
+                    self._mount_answer(scroll, recorded_answer)
                     meta_parts = []
                     if self.cfg.show_timing:
                         meta_parts.append(f"Думал {elapsed:.1f} сек")

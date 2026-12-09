@@ -113,6 +113,17 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             await pilot.pause()
             assert app.cfg.permission_mode == "ASK_MODE"
 
+            # Test grey CodeBlockWidget with top Copy button renders for fenced code
+            from textual.containers import VerticalScroll
+            from mimicode.tui import CodeBlockWidget
+
+            scroll = app.query_one("#chat-scroll", VerticalScroll)
+            app._mount_answer(scroll, "Пример:\n```html\n<h1>Test</h1>\n```\nГотово.")
+            await pilot.pause()
+            cb = app.query_one(CodeBlockWidget)
+            assert cb.code == "<h1>Test</h1>"
+            assert cb.query_one(".cb-copy") is not None
+
     asyncio.run(run())
 
 

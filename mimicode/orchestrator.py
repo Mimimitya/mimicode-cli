@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
@@ -177,7 +178,34 @@ class AgentOrchestrator:
             if had_error and iteration < max_iters:
                 continue_editing = True
                 final_answer = None
-            # If the model only emitted <plan> with zero commands/answer, nudge it to actually execute!
+
+            # Guard 1: If the model dumped raw HTML/code into chat instead of editing files on disk, REJECT and force real file tools!
+            dumped_code_in_chat = (
+                not all_modified
+                and not tool_results
+                and (
+                    "<!DOCTYPE" in full_text
+                    or "<html" in full_text.lower()
+                    or bool(re.search(r"```(?:html|css|js|javascript|ts|python|py)\b", full_text, flags=re.IGNORECASE))
+                )
+            )
+            if dumped_code_in_chat and iteration < max_iters:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[SYSTEM ERROR] Ты отправил код прямо в чат вместо изменения файлов на диске! "
+                            f"Это запрещено. Сейчас же вызови команду с маркером {nonce}: "
+                            f"если файл уже существует — сначала `read_file` с `\"continue_editing\": true`, "
+                            f"затем `add_change` (`<<<PLACE>>>...<<<WITH>>>...<<<END>>>`); если файла нет — `create_file`. "
+                            f"НЕ пиши код в поле `answer`!"
+                        ),
+                    }
+                )
+                final_answer = None
+                continue
+
+            # Guard 2: If the model only emitted <plan> with zero commands/answer, nudge it to actually execute!
             if not saw_final and not tool_results and not all_modified and iteration < max_iters:
                 messages.append(
                     {
@@ -185,7 +213,7 @@ class AgentOrchestrator:
                         "content": (
                             f"Ты написал только план, но не вызвал ни одной команды. "
                             f"Немедленно выполни задачу: выведи командный блок с маркером {nonce} "
-                            f"(например create_file с <<<CONTENT>>>...<<<END>>>) и завершающий блок final."
+                            f"(сначала read_file для существующего файла или add_change / create_file) и завершающий блок final."
                         ),
                     }
                 )
