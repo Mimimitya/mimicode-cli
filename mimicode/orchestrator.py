@@ -82,7 +82,12 @@ class AgentOrchestrator:
 
         return "\n\n---\n\n".join([identity, preflight_block, context_block] + extras)
 
-    async def run_stream(self, cfg: CLIConfig, user_message: str) -> AsyncGenerator[Dict[str, Any], None]:
+    async def run_stream(
+        self,
+        cfg: CLIConfig,
+        user_message: str,
+        prior_history: Optional[List[Dict[str, str]]] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
         t_start = time.perf_counter()
         clean = user_message.strip()
         plan_mode = clean.startswith("/plan")
@@ -104,10 +109,10 @@ class AgentOrchestrator:
 
         nonce = generate_nonce()
         system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode)
-        messages: List[Dict[str, str]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": clean},
-        ]
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        if prior_history:
+            messages.extend(prior_history)
+        messages.append({"role": "user", "content": clean})
 
         final_comment: Optional[str] = None
         all_modified: List[Dict[str, str]] = []

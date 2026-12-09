@@ -20,6 +20,7 @@ from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, 
 from textual.widgets.option_list import Option
 
 from . import MODEL_DISPLAY_NAME, __version__
+from .chat_store import ChatSession, ChatStore
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
 from .context_store import ContextStore
 from .engine import GraphiteEngine
@@ -50,6 +51,8 @@ THEME_ACCENT_HEX = {
 SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/plan", "Пошаговый план и выполнение"),
     ("/permissions", "Разрешения на правки файлов (auto / ask)"),
+    ("/chats", "Список актуальных чатов (продолжить общение)"),
+    ("/new", "Начать новый чат в текущей папке"),
     ("/skill", "Авто-установка скилла по ссылке GitHub или файлу"),
     ("/mcp", "Авто-подключение MCP-сервера по ссылке или команде"),
     ("/folder", "Выбрать или создать папку проекта"),
@@ -222,15 +225,22 @@ class FolderPickerScreen(Screen[Path]):
         align: center middle;
     }
     #btn-open {
-        width: 30;
+        width: 28;
         background: #FFFFFF;
         color: #000000;
         text-style: bold;
         border: none;
-        margin-right: 2;
+        margin-right: 1;
+    }
+    #btn-chats {
+        width: 24;
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
     }
     #btn-quit {
-        width: 16;
+        width: 14;
         background: #1E1E24;
         color: #A1A1AA;
         border: none;
@@ -242,10 +252,11 @@ class FolderPickerScreen(Screen[Path]):
     }
     """
 
-    def __init__(self, initial_dir: Path) -> None:
+    def __init__(self, initial_dir: Path, chat_store: ChatStore) -> None:
         super().__init__()
         self.current_root = initial_dir.resolve()
         self.selected_dir = self.current_root
+        self.chat_store = chat_store
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker-root"):
@@ -265,6 +276,7 @@ class FolderPickerScreen(Screen[Path]):
             yield Static("", id="picker-error")
             with Horizontal(id="action-row"):
                 yield Button("Открыть выбранную папку", id="btn-open")
+                yield Button(f"Актуальные чаты ({len(self.chat_store.list_recent())})", id="btn-chats")
                 yield Button("Выход", id="btn-quit")
 
     @on(DirectoryTree.DirectorySelected)
@@ -343,9 +355,131 @@ class FolderPickerScreen(Screen[Path]):
     def _on_new_submit(self) -> None:
         self._on_create()
 
+    @on(Button.Pressed, "#btn-chats")
+    def _on_open_chats(self) -> None:
+        def _after_chat(chat_id: Optional[str]) -> None:
+            if chat_id:
+                self.dismiss(("chat", chat_id))
+
+        self.app.push_screen(ChatsModal(self.chat_store), _after_chat)
+
     @on(Button.Pressed, "#btn-quit")
     def _on_quit(self) -> None:
         self.app.exit()
+
+
+class ChatsModal(ModalScreen[Optional[str]]):
+    """Modal listing recent chats so the user can resume any started conversation."""
+
+    CSS = """
+    ChatsModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.8);
+    }
+    #chats-box {
+        width: 82;
+        max-width: 92%;
+        height: 76%;
+        background: #121216;
+        padding: 1 3;
+    }
+    #chats-title {
+        color: #FFFFFF;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #chats-list {
+        height: 1fr;
+        background: #0B0B0D;
+        border: none;
+        margin-bottom: 1;
+    }
+    #chats-empty {
+        color: #71717A;
+        margin: 2 0;
+    }
+    #chats-actions {
+        height: 3;
+        align: center middle;
+    }
+    #chats-open {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+        border: none;
+        margin-right: 1;
+    }
+    #chats-del {
+        background: #241012;
+        color: #FF6B6B;
+        border: none;
+        margin-right: 1;
+    }
+    #chats-close {
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "close", "Закрыть")]
+
+    def __init__(self, chat_store: ChatStore) -> None:
+        super().__init__()
+        self.chat_store = chat_store
+        self.sessions: List[ChatSession] = self.chat_store.list_recent()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chats-box"):
+            yield Static("Актуальные чаты — выберите, чтобы продолжить общение", id="chats-title")
+            if self.sessions:
+                ol = OptionList(id="chats-list")
+                for s in self.sessions:
+                    folder = Path(s.workspace_path).name or s.workspace_path
+                    ts = time.strftime("%d.%m %H:%M", time.localtime(s.updated_at))
+                    ol.add_option(Option(f"{s.title}  ·  [{folder}]  ·  {len(s.messages)} сообщ.  ·  {ts}", id=s.id))
+                yield ol
+            else:
+                yield Static("Пока нет начатых чатов. Откройте папку и отправьте первое сообщение.", id="chats-empty")
+            with Horizontal(id="chats-actions"):
+                if self.sessions:
+                    yield Button("Продолжить чат", id="chats-open")
+                    yield Button("Удалить", id="chats-del")
+                yield Button("Закрыть", id="chats-close")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def _selected_id(self) -> Optional[str]:
+        if not self.sessions:
+            return None
+        ol = self.query_one("#chats-list", OptionList)
+        idx = ol.highlighted if ol.highlighted is not None else 0
+        if 0 <= idx < len(self.sessions):
+            return self.sessions[idx].id
+        return None
+
+    @on(OptionList.OptionSelected, "#chats-list")
+    def _on_selected(self, event: OptionList.OptionSelected) -> None:
+        if 0 <= event.option_index < len(self.sessions):
+            self.dismiss(self.sessions[event.option_index].id)
+
+    @on(Button.Pressed, "#chats-open")
+    def _on_open(self) -> None:
+        cid = self._selected_id()
+        if cid:
+            self.dismiss(cid)
+
+    @on(Button.Pressed, "#chats-del")
+    def _on_delete(self) -> None:
+        cid = self._selected_id()
+        if cid:
+            self.chat_store.delete(cid)
+            self.dismiss(None)
+
+    @on(Button.Pressed, "#chats-close")
+    def _on_close(self) -> None:
+        self.dismiss(None)
 
 
 class PermissionsModal(ModalScreen[Optional[str]]):
@@ -708,7 +842,7 @@ class MimiTUIApp(App):
     #input-bar {
         height: auto;
         background: #0B0B0D;
-        padding: 1 2;
+        padding: 1 2 0 2;
     }
     #prompt-input {
         width: 1fr;
@@ -716,11 +850,26 @@ class MimiTUIApp(App):
         color: #FFFFFF;
         border: none;
     }
+    #bottom-bar {
+        height: 3;
+        background: #0B0B0D;
+        padding: 0 2;
+        align: left middle;
+    }
+    .bottom-btn {
+        height: 1;
+        min-width: 12;
+        background: #1B1B20;
+        color: #D4D4D8;
+        border: none;
+        margin-right: 1;
+        padding: 0 2;
+    }
     #status-line {
         height: 1;
         color: #71717A;
-        padding: 0 2;
-        background: #0B0B0D;
+        padding: 0 1;
+        width: 1fr;
     }
     """
 
@@ -748,6 +897,8 @@ class MimiTUIApp(App):
         self.tools = WorkspaceTools(self.engine, self.context_store)
         self.skills = SkillsManager()
         self.mcp = MCPManager()
+        self.chat_store = ChatStore()
+        self.active_chat: Optional[ChatSession] = None
         self.orchestrator = AgentOrchestrator(
             engine=self.engine,
             context_store=self.context_store,
@@ -767,10 +918,14 @@ class MimiTUIApp(App):
                 placeholder="Напишите задачу... (введите / для списка команд или $ для расширений)",
                 id="prompt-input",
             )
-        yield Static(
-            "Enter — отправить  ·  / — команды  ·  /permissions — права  ·  /folder — папка  ·  Ctrl+C — выход",
-            id="status-line",
-        )
+        with Horizontal(id="bottom-bar"):
+            yield Button("Актуальные чаты", id="btn-main-chats", classes="bottom-btn")
+            yield Button("Новый чат", id="btn-main-new", classes="bottom-btn")
+            yield Button("Папка", id="btn-main-folder", classes="bottom-btn")
+            yield Static(
+                "/ — команды  ·  /permissions — права  ·  /config — настройки  ·  Ctrl+C — выход",
+                id="status-line",
+            )
 
     def _meta_text(self) -> str:
         mode = "Авто" if self.cfg.permission_mode == "FULL_PERMISSION" else "Подтверждать"
@@ -786,22 +941,85 @@ class MimiTUIApp(App):
         self._ac_prefix_start: int = 0
         self._apply_theme_colors()
         if not self.skip_picker:
-            self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path)), self._on_folder_picked)
+            self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
         else:
+            self.active_chat = self.chat_store.create(self.cfg.workspace_path)
             self._post_welcome()
             self.query_one("#prompt-input", Input).focus()
 
-    def _on_folder_picked(self, picked: Optional[Path]) -> None:
+    def _on_folder_picked(self, picked: object) -> None:
         if picked is None:
             self.exit()
             return
-        self.cfg.workspace_path = str(picked.resolve())
+        if isinstance(picked, tuple) and len(picked) == 2 and picked[0] == "chat":
+            self._resume_chat(str(picked[1]))
+            return
+        folder = Path(str(picked)).resolve()
+        self.cfg.workspace_path = str(folder)
+        self.active_chat = self.chat_store.create(self.cfg.workspace_path)
         self.query_one("#top-meta", Static).update(self._meta_text())
         self._post_welcome()
         self.query_one("#prompt-input", Input).focus()
 
     def action_change_folder(self) -> None:
-        self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path)), self._on_folder_picked)
+        self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
+
+    @work(exclusive=True)
+    async def _resume_chat(self, chat_id: str) -> None:
+        sess = self.chat_store.get(chat_id)
+        if not sess:
+            return
+        self.active_chat = sess
+        self.cfg.workspace_path = sess.workspace_path
+        self.query_one("#top-meta", Static).update(self._meta_text())
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        await scroll.remove_children()
+        scroll.mount(Static(f"Продолжен чат: {sess.title}  ·  Папка: {sess.workspace_path}", classes="msg-sys"))
+        for m in sess.messages:
+            if m.get("role") == "user":
+                scroll.mount(Static(f"Вы: {m.get('text', '')}", classes="msg-user"))
+            else:
+                scroll.mount(Static(MODEL_DISPLAY_NAME, classes="msg-asst-head"))
+                if m.get("plan") and self.cfg.show_plan:
+                    scroll.mount(Static(f"ПЛАН\n{m['plan']}", classes="msg-plan"))
+                if m.get("answer"):
+                    scroll.mount(Markdown(m["answer"], classes="msg-answer"))
+                meta_parts = []
+                if m.get("elapsed_sec") and self.cfg.show_timing:
+                    meta_parts.append(f"Думал {float(m['elapsed_sec']):.1f} сек")
+                if m.get("modified_files"):
+                    meta_parts.append("Файлы: " + ", ".join(x.get("file", "") for x in m["modified_files"]))
+                if meta_parts:
+                    scroll.mount(Static(" · ".join(meta_parts), classes="msg-meta"))
+        scroll.scroll_end(animate=False)
+        self.query_one("#prompt-input", Input).focus()
+
+    def _open_chats_modal(self) -> None:
+        def _after(chat_id: Optional[str]) -> None:
+            if chat_id:
+                self._resume_chat(chat_id)
+
+        self.push_screen(ChatsModal(self.chat_store), _after)
+
+    @on(Button.Pressed, "#btn-main-chats")
+    def _btn_main_chats(self) -> None:
+        self._open_chats_modal()
+
+    @on(Button.Pressed, "#btn-main-new")
+    def _btn_main_new(self) -> None:
+        self._start_new_chat()
+
+    @on(Button.Pressed, "#btn-main-folder")
+    def _btn_main_folder(self) -> None:
+        self.action_change_folder()
+
+    @work(exclusive=True)
+    async def _start_new_chat(self) -> None:
+        self.active_chat = self.chat_store.create(self.cfg.workspace_path)
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        await scroll.remove_children()
+        self._post_welcome()
+        self.query_one("#prompt-input", Input).focus()
 
     def _post_welcome(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -930,6 +1148,12 @@ class MimiTUIApp(App):
         if cmd == "/folder":
             self.action_change_folder()
             return
+        if cmd == "/chats":
+            self._open_chats_modal()
+            return
+        if cmd == "/new":
+            self._start_new_chat()
+            return
         if cmd in ("/permissions", "/perm"):
             if len(parts) >= 2 and parts[1].lower() in ("auto", "full", "off", "full_permission"):
                 self.cfg.permission_mode = "FULL_PERMISSION"
@@ -1043,6 +1267,11 @@ class MimiTUIApp(App):
             return
 
         # Run Agent Loop
+        if self.active_chat is None:
+            self.active_chat = self.chat_store.create(self.cfg.workspace_path)
+        prior_history = self.chat_store.build_prior_history(self.active_chat.id)
+        self.chat_store.append_message(self.active_chat.id, {"role": "user", "text": line, "ts": time.time()})
+
         self._busy = True
         status_bar = self.query_one("#status-line", Static)
         status_bar.update(f"{MODEL_DISPLAY_NAME} думает...")
@@ -1052,9 +1281,12 @@ class MimiTUIApp(App):
 
         t0 = time.perf_counter()
         seen_plans: List[str] = []
+        recorded_answer = ""
+        recorded_modified: List[dict] = []
+        recorded_elapsed = 0.0
 
         try:
-            async for ev in self.orchestrator.run_stream(self.cfg, line):
+            async for ev in self.orchestrator.run_stream(self.cfg, line, prior_history=prior_history):
                 etype = ev.get("event")
                 if etype == "plan_done" and self.cfg.show_plan:
                     pt = (ev.get("plan") or "").strip()
@@ -1083,25 +1315,40 @@ class MimiTUIApp(App):
                 elif etype == "patch_rejected" and self.cfg.show_tool_logs:
                     scroll.mount(Static(f"  [Отклонено] {ev.get('file')}", classes="msg-tool"))
                 elif etype == "error":
-                    scroll.mount(Static(f"Ошибка: {ev.get('message')}", classes="msg-err"))
+                    recorded_answer = f"Ошибка: {ev.get('message')}"
+                    scroll.mount(Static(recorded_answer, classes="msg-err"))
                 elif etype == "final":
                     elapsed = ev.get("elapsed_sec")
                     if elapsed is None:
                         elapsed = round(time.perf_counter() - t0, 2)
-                    scroll.mount(Markdown(ev.get("answer") or "", classes="msg-answer"))
-                    modified = ev.get("modified_files") or []
+                    recorded_answer = ev.get("answer") or ""
+                    recorded_modified = ev.get("modified_files") or []
+                    recorded_elapsed = float(elapsed)
+                    scroll.mount(Markdown(recorded_answer, classes="msg-answer"))
                     meta_parts = []
                     if self.cfg.show_timing:
                         meta_parts.append(f"Думал {elapsed:.1f} сек")
-                    if modified:
-                        meta_parts.append("Файлы: " + ", ".join(m.get("file", "") for m in modified))
+                    if recorded_modified:
+                        meta_parts.append("Файлы: " + ", ".join(m.get("file", "") for m in recorded_modified))
                     if meta_parts:
                         scroll.mount(Static(" · ".join(meta_parts), classes="msg-meta"))
                 scroll.scroll_end(animate=False)
         finally:
+            if self.active_chat and recorded_answer:
+                self.chat_store.append_message(
+                    self.active_chat.id,
+                    {
+                        "role": "assistant",
+                        "plan": seen_plans[-1] if seen_plans else "",
+                        "answer": recorded_answer,
+                        "modified_files": recorded_modified,
+                        "elapsed_sec": recorded_elapsed,
+                        "ts": time.time(),
+                    },
+                )
             self._busy = False
             status_bar.update(
-                "Enter — отправить  ·  /folder — выбрать папку  ·  /config — кастомизация  ·  /help — команды  ·  Ctrl+C — выход"
+                "/ — команды  ·  /permissions — права  ·  /config — настройки  ·  Ctrl+C — выход"
             )
             self.query_one("#prompt-input", Input).focus()
 

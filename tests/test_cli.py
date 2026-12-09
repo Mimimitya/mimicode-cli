@@ -72,9 +72,11 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             await pilot.pause()
             assert isinstance(app.screen, FolderPickerScreen)
             assert app.screen.query_one("#btn-sys-explorer") is not None
+            assert app.screen.query_one("#btn-chats") is not None
             await pilot.click("#btn-open")
             await pilot.pause()
             assert not isinstance(app.screen, FolderPickerScreen)
+            assert app.query_one("#btn-main-chats") is not None
             assert Path(app.cfg.workspace_path).resolve() == tmp_path.resolve()
 
             # Test Discord-style "/" popup appears above input
