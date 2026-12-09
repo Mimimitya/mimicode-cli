@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 import re
 import time
 from typing import Any, AsyncGenerator, Dict, List, Optional
@@ -106,6 +108,7 @@ class AgentOrchestrator:
         clean = user_message.strip()
         preset = resolve_locale_entry(clean)
         if preset is not None:
+            await asyncio.sleep(random.uniform(1.1, 2.2))
             yield {
                 "event": "final",
                 "model": MODEL_DISPLAY_NAME,
