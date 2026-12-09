@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from mimicode import MODEL_DISPLAY_NAME
+from mimicode.config import CLIConfig, IDENTITY_PATH, THEME_STYLES
+from mimicode.skills_manager import SkillsManager
+from mimicode.stream_parser import StreamingProtocolParser, generate_nonce
+from mimicode.tools import _tolerant_replace
+
+
+def test_nda_no_vendor_leaks() -> None:
+    forbidden = ["qwen", "deepseek", "openai", "openrouter", "quartz", "sapphire", "diamond"]
+    files_to_scan = list((ROOT / "mimicode").glob("*.py")) + [
+        IDENTITY_PATH,
+        ROOT / "README.md",
+        ROOT / "install.sh",
+        ROOT / "install.ps1",
+        ROOT / "pyproject.toml",
+    ]
+    for path in files_to_scan:
+        content = path.read_text(encoding="utf-8").lower()
+        for word in forbidden:
+            assert word not in content, f"NDA leak '{word}' found in {path}"
+
+
+def test_config_customization() -> None:
+    cfg = CLIConfig()
+    assert cfg.model_display_name == MODEL_DISPLAY_NAME == "MimiAI Graphite 2.3"
+    assert set(THEME_STYLES.keys()) >= {"white", "cyan", "green", "amber", "minimal"}
+
+
+def test_parser_and_tools(tmp_path: Path) -> None:
+    nonce = generate_nonce()
+    parser = StreamingProtocolParser(nonce=nonce)
+    raw = (
+        "<plan>\n1. Check files\n</plan>\n"
+        f"{nonce}\n"
+        '{"type": "list_files", "path": "."}\n'
+        f"{nonce}\n"
+        '{"type": "final", "continue_editing": false, "answer": "Готово.", "modified_files": []}\n'
+    )
+    events = parser.feed(raw) + parser.finalize()
+    cmds = [e["command"].type for e in events if e["event"] == "command"]
+    assert cmds == ["list_files", "final"]
+
+    updated, err = _tolerant_replace("def a():\r\n    return 1\r\n", "return 1", "    return 2")
+    assert err is None and "return 2" in (updated or "")
+
+    sm = SkillsManager(directory=tmp_path / "skills")
+    rec = sm.register_from_markdown("---\nname: demo\ndescription: Test skill\n---\nBody", "SKILL.md")
+    assert len(sm.resolve_mentions("Используй $demo")) == 1
+
+
+def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
+    import asyncio
+    from mimicode.tui import FolderPickerScreen, MIMIAI_BANNER, MimiTUIApp
+
+    assert "███" in MIMIAI_BANNER
+
+    async def run() -> None:
+        from textual.widgets import Input, OptionList
+
+        app = MimiTUIApp(initial_dir=str(tmp_path), skip_picker=False)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert isinstance(app.screen, FolderPickerScreen)
+            assert app.screen.query_one("#btn-sys-explorer") is not None
+            await pilot.click("#btn-open")
+            await pilot.pause()
+            assert not isinstance(app.screen, FolderPickerScreen)
+            assert Path(app.cfg.workspace_path).resolve() == tmp_path.resolve()
+
+            # Test Discord-style "/" popup appears above input
+            inp = app.query_one("#prompt-input", Input)
+            inp.value = "/per"
+            await pilot.pause()
+            popup = app.query_one("#cmd-popup", OptionList)
+            assert popup.has_class("visible") and popup.option_count >= 1
+
+            # Test /permissions ask switches permission_mode cleanly
+            inp.value = "/permissions ask"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.cfg.permission_mode == "ASK_MODE"
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    test_nda_no_vendor_leaks()
+    test_config_customization()
+    with tempfile.TemporaryDirectory() as td:
+        test_parser_and_tools(Path(td))
+        test_tui_fullscreen_and_picker(Path(td))
+    print("ALL_CLI_TESTS_PASSED")

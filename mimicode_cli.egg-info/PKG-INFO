@@ -1,0 +1,57 @@
+Metadata-Version: 2.4
+Name: mimicode-cli
+Version: 2.3.0
+Summary: MimiCode CLI — локальный ИИ-агент разработки на базе MimiAI Graphite 2.3 (Windows, macOS, Linux)
+License: MIT
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: httpx>=0.27.0
+Requires-Dist: pydantic>=2.9.0
+Requires-Dist: beautifulsoup4>=4.12.3
+Requires-Dist: rich>=13.7.0
+Requires-Dist: textual>=0.85.0
+Dynamic: license-file
+
+# MimiCode CLI
+
+Кроссплатформенный полноэкранный ИИ-агент разработки для **Windows**, **macOS** и **Linux** на базе **MimiAI Graphite 2.3**.
+
+
+## Установка одной командой
+
+### macOS и Linux
+```bash
+curl -fsSL https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install.sh | bash
+```
+
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install.ps1 | iex
+```
+
+### Через npm
+```bash
+npm install -g git+https://github.com/Mimimitya/mimicode-cli.git
+```
+
+> Если на устройстве установлен Rust (`cargo`), при установке автоматически собирается нативное ядро **Rust + C++17** (`mimicode-core`). Если Rust не установлен — автоматически используется встроенный движок Node.js.
+
+## Запуск
+
+```bash
+mimi                  # Полноэкранный TUI с выбором папки и системным проводником
+mimi -d ./project     # Открыть сразу в указанной папке
+mimi "запрос"         # Одноразовая задача в текущей папке
+mimi doctor           # Диагностика MimiAI Graphite 2.3 и Rust+C++ ядра
+```
+
+## Возможности
+
+- **Только `MimiAI Graphite 2.3`** — локальная работа без облачных ключей.
+- **Полноэкранный TUI** — альтернативный экранный буфер без видимого терминала, блочный логотип `MimiAI`, выбор/создание папки и кнопка системного проводника `[E]`.
+- **Всплывающий список команд `/` и `$`** — при вводе `/` или `$` над строкой ввода открывается меню команд с навигацией `↑ / ↓` и автодополнением `Tab`.
+- **Команда `/permissions`** — переключение между режимом без запросов (`auto`) и подтверждением каждого diff (`ask`).
+- **Встроенный стандарт дизайна сайтов** — анти-шаблонная верстка уровня коммерческих продуктов.
+- **Автономная установка расширений только через CLI**: `/skill <url|файл>` и `/mcp <url|команда>`.
+- **Кастомизация (`/config`)**: темы (`white`, `cyan`, `green`, `amber`, `minimal`), режим файлов, план, логи, таймер и температура.

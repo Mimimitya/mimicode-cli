@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+from . import MODEL_DISPLAY_NAME
+from .config import CLIConfig, IDENTITY_PATH
+from .context_store import ContextStore
+from .engine import GraphiteEngine
+from .mcp_manager import MCPManager
+from .preflight import collect_preflight_snapshot, format_preflight_block
+from .skills_manager import SkillsManager
+from .stream_parser import ParsedCommand, StreamingProtocolParser, generate_nonce
+from .tools import WorkspaceTools
+from .web_search import custom_web_search, fetch_url_smart
+
+
+class AgentOrchestrator:
+    """Append-Only Agent Loop powered exclusively by MimiAI Graphite 2.3."""
+
+    def __init__(
+        self,
+        engine: GraphiteEngine,
+        context_store: ContextStore,
+        tools: WorkspaceTools,
+        skills: SkillsManager,
+        mcp: MCPManager,
+    ) -> None:
+        self.engine = engine
+        self.context_store = context_store
+        self.tools = tools
+        self.skills = skills
+        self.mcp = mcp
+
+    def _build_system_prompt(self, cfg: CLIConfig, nonce: str, user_message: str, plan_mode: bool) -> str:
+        identity = (
+            IDENTITY_PATH.read_text(encoding="utf-8")
+            .replace("[CURRENT_NONCE]", nonce)
+            .replace("[PERMISSION_MODE]", cfg.permission_mode)
+        )
+        preflight_block = format_preflight_block(collect_preflight_snapshot(cfg.workspace_path))
+        context_block = f"[GLOBAL MEMORY: context.json]\n```json\n{self.context_store.get_serialized()}\n```"
+
+        listing = self.tools.list_files(cfg, ".", max_entries=50)
+        files_preview = (
+            "\n".join(f"- {f['path']} ({f['size']} B)" for f in listing.get("files", []))
+            if listing.get("ok") and listing.get("files")
+            else "(папка проекта пуста)"
+        )
+        extras: List[str] = [f"[PROJECT FILES]\n{files_preview}"]
+
+        if plan_mode:
+            extras.append(
+                "[MODE: /plan]\nСоставь пошаговый план внутри <plan>...</plan> и последовательно выполни все пункты до результата."
+            )
+
+        for sk in self.skills.resolve_mentions(user_message):
+            extras.append(f"[ACTIVE SKILL: ${sk.name}]\nОписание: {sk.description}\nИнструкции:\n{sk.content}")
+
+        mentioned_mcp = self.mcp.resolve_mentions(user_message)
+        mcp_servers = mentioned_mcp if mentioned_mcp else list(self.mcp.servers.values())
+        if mcp_servers:
+            mcp_lines = [
+                "[AVAILABLE MCP SERVERS]",
+                "Используй реальные MCP-инструменты ниже, передавай все обязательные параметры (`*`) и проверяй ответ сервера.",
+            ]
+            for srv in mcp_servers:
+                mcp_lines.append(f"### Server `${srv.name}` ({srv.transport}): {srv.description or srv.url or srv.command}")
+                for t in srv.tools:
+                    tname = t.get("name", "?")
+                    tdesc = " ".join(str(t.get("description", "")).split())[:140]
+                    schema = t.get("inputSchema") or {}
+                    props = schema.get("properties") or {}
+                    req = set(schema.get("required") or [])
+                    sig = []
+                    for k, v in props.items():
+                        ttype = "/".join(str(e) for e in v["enum"]) if isinstance(v, dict) and v.get("enum") else (v.get("type", "any") if isinstance(v, dict) else "any")
+                        sig.append(f"{k}{'*' if k in req else ''}:{ttype}")
+                    mcp_lines.append(f"  - `{tname}({', '.join(sig)})`: {tdesc}")
+            extras.append("\n".join(mcp_lines))
+
+        return "\n\n---\n\n".join([identity, preflight_block, context_block] + extras)
+
+    async def run_stream(self, cfg: CLIConfig, user_message: str) -> AsyncGenerator[Dict[str, Any], None]:
+        t_start = time.perf_counter()
+        clean = user_message.strip()
+        plan_mode = clean.startswith("/plan")
+        if plan_mode:
+            clean = clean[len("/plan"):].strip() or "Составь план работы и выполни его по пунктам."
+        elif clean.startswith("/skill"):
+            arg = clean[len("/skill"):].strip()
+            clean = (
+                f"Установи скилл автономно без ручных форм. Запрос: {arg}. "
+                "Прочитай ссылку через fetch_url или локальный файл через read_file, затем зарегистрируй через install_skill и сообщи имя $скилла."
+            )
+        elif clean.startswith("/mcp"):
+            arg = clean[len("/mcp"):].strip()
+            clean = (
+                f"Установи и подключи MCP-сервер автономно. Запрос: {arg}. "
+                "Если передана ссылка — прочитай инструкцию через fetch_url (или web_search), при необходимости выполни установку через run_command, "
+                "затем зарегистрируй сервер через install_mcp и сообщи имя $сервера и список инструментов."
+            )
+
+        nonce = generate_nonce()
+        system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode)
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": clean},
+        ]
+
+        final_comment: Optional[str] = None
+        all_modified: List[Dict[str, str]] = []
+        rejected: List[str] = []
+        failed: List[str] = []
+        final_answer: Optional[str] = None
+        max_iters = max(1, min(25, int(cfg.max_iterations)))
+
+        for iteration in range(1, max_iters + 1):
+            parser = StreamingProtocolParser(nonce=nonce)
+            full_text = ""
+            tool_results: List[str] = []
+            continue_editing = False
+            saw_final = False
+            had_error = False
+
+            async for chunk in self.engine.stream_chat(cfg, messages):
+                if chunk.error:
+                    yield {"event": "error", "message": chunk.error}
+                    return
+                if chunk.delta:
+                    full_text += chunk.delta
+                    for ev in parser.feed(chunk.delta):
+                        if ev["event"] == "command":
+                            async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed):
+                                if tev.get("_final_meta"):
+                                    saw_final = True
+                                    continue_editing = bool(tev["continue_editing"])
+                                    final_comment = tev.get("comment") or final_comment
+                                    if tev.get("answer"):
+                                        final_answer = tev["answer"]
+                                elif tev.get("_tool_error"):
+                                    had_error = True
+                                else:
+                                    yield tev
+                        else:
+                            yield ev
+                if chunk.done:
+                    yield {"event": "usage", "input_tokens": chunk.input_tokens, "output_tokens": chunk.output_tokens}
+
+            for ev in parser.finalize():
+                if ev["event"] == "command":
+                    async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed):
+                        if tev.get("_final_meta"):
+                            saw_final = True
+                            continue_editing = bool(tev["continue_editing"])
+                            final_comment = tev.get("comment") or final_comment
+                            if tev.get("answer"):
+                                final_answer = tev["answer"]
+                        elif tev.get("_tool_error"):
+                            had_error = True
+                        else:
+                            yield tev
+                else:
+                    yield ev
+
+            messages.append({"role": "assistant", "content": full_text})
+            if had_error and iteration < max_iters:
+                continue_editing = True
+                final_answer = None
+            if (not saw_final and not tool_results) or (saw_final and not continue_editing):
+                break
+            messages.append({"role": "user", "content": "\n\n".join(tool_results) if tool_results else "[SYSTEM: Продолжай выполнение задачи.]"})
+
+        self.context_store.append_task_record_zero_cost(clean, final_comment, all_modified)
+        await self.context_store.maybe_compress_background(cfg)
+
+        answer = final_answer
+        if not answer:
+            if all_modified:
+                answer = "Изменения записаны на диск: " + ", ".join(f"`{m['file']}`" for m in all_modified) + "."
+            elif rejected:
+                answer = "Изменения отклонены пользователем: " + ", ".join(f"`{f}`" for f in rejected) + "."
+            elif failed:
+                answer = "Задача не завершена из-за ошибок:\n- " + "\n- ".join(failed[-3:])
+            else:
+                answer = "Работа завершена без изменений в файлах."
+
+        yield {
+            "event": "final",
+            "model": MODEL_DISPLAY_NAME,
+            "answer": answer,
+            "modified_files": all_modified,
+            "elapsed_sec": round(time.perf_counter() - t_start, 2),
+        }
+
+    async def _handle_command(
+        self,
+        cfg: CLIConfig,
+        cmd: ParsedCommand,
+        tool_results: List[str],
+        modified_files: List[Dict[str, str]],
+        rejected_files: List[str],
+        failed_tools: List[str],
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        ctype, p = cmd.type, cmd.payload
+        if ctype == "final":
+            yield {"_final_meta": True, "continue_editing": bool(p.get("continue_editing", False)), "comment": p.get("comment"), "answer": p.get("answer")}
+            return
+
+        if ctype == "list_files":
+            sub = str(p.get("path", "."))
+            yield {"event": "tool_start", "tool": "list_files", "label": sub}
+            res = self.tools.list_files(cfg, sub)
+            yield {"event": "tool_result", "tool": "list_files", "ok": res.get("ok", False), "summary": f"Файлов: {len(res.get('files', []))}" if res.get("ok") else res.get("error")}
+            body = "\n".join(f"- {f['path']} ({f['size']} B)" for f in res.get("files", [])) or "(пусто)"
+            tool_results.append(f"[TOOL RESULT: list_files {sub}]\n{body}")
+            return
+
+        if ctype == "read_file":
+            fp, lines = str(p.get("file", "")), p.get("lines")
+            yield {"event": "tool_start", "tool": "read_file", "label": fp}
+            res = await self.tools.read_file(cfg, fp, lines=lines)
+            yield {"event": "tool_result", "tool": "read_file", "ok": res.get("ok", False), "summary": f"{res.get('mode')} ({res.get('total_lines', 0)} строк)" if res.get("ok") else res.get("error")}
+            tool_results.append(f"[TOOL RESULT: read_file {fp}]\n{res.get('content') if res.get('ok') else res.get('error')}")
+            return
+
+        if ctype == "search_code":
+            q = str(p.get("query", ""))
+            yield {"event": "tool_start", "tool": "search_code", "label": q}
+            res = self.tools.search_code(cfg, q, glob=p.get("glob"))
+            yield {"event": "tool_result", "tool": "search_code", "ok": res.get("ok", False), "summary": f"Совпадений: {res.get('count', 0)}"}
+            tool_results.append(f"[TOOL RESULT: search_code '{q}']\n" + ("\n".join(res.get("matches", [])) or "Ничего не найдено."))
+            return
+
+        if ctype == "run_command":
+            command = str(p.get("command", ""))
+            yield {"event": "tool_start", "tool": "run_command", "label": command}
+            res = await self.tools.run_command(cfg, command)
+            yield {"event": "tool_result", "tool": "run_command", "ok": res.get("ok", False), "summary": f"exit {res.get('exit_code')}"}
+            tool_results.append(f"[TOOL RESULT: run_command `{command}` (exit={res.get('exit_code')})]\n{res.get('output')}")
+            return
+
+        if ctype in ("add_change", "create_file"):
+            fp = str(p.get("file", ""))
+            expl = str(p.get("explanation", "Изменение файла"))
+            yield {"event": "tool_start", "tool": ctype, "label": f"{fp}: {expl}"}
+            res = (
+                await self.tools.apply_or_queue_change(cfg, fp, expl, cmd.place or "", cmd.replacement or "")
+                if ctype == "add_change"
+                else await self.tools.apply_or_queue_create(cfg, fp, expl, cmd.content or "")
+            )
+            if not res.get("ok"):
+                err = str(res.get("error", "Ошибка записи"))
+                failed_tools.append(f"{ctype} {fp}: {err}")
+                yield {"event": "tool_result", "tool": ctype, "ok": False, "summary": err}
+                yield {"_tool_error": True}
+                tool_results.append(f"[TOOL RESULT: {ctype} {fp}] ОШИБКА: {err}")
+                return
+            if res.get("status") == "pending_approval":
+                yield {"event": "patch_pending", "patch": res["patch"]}
+                decided = await self.tools.wait_for_patch_decision(res["patch_obj"])
+                if decided.status == "approved":
+                    modified_files.append({"file": decided.file, "summary": expl})
+                    yield {"event": "patch_applied", "file": decided.file}
+                    tool_results.append(f"[TOOL RESULT: {ctype} {decided.file}] Подтверждено и записано.")
+                else:
+                    rejected_files.append(decided.file)
+                    yield {"event": "patch_rejected", "file": decided.file}
+                    tool_results.append(f"[TOOL RESULT: {ctype} {decided.file}] Отклонено пользователем.")
+                return
+            modified_files.append({"file": res["file"], "summary": expl})
+            yield {"event": "patch_applied", "file": res["file"], "bytes": res.get("bytes", 0)}
+            tool_results.append(f"[TOOL RESULT: {ctype} {res['file']}] Записано ({res.get('bytes', 0)} байт).")
+            return
+
+        if ctype == "web_search":
+            q = str(p.get("query", ""))
+            yield {"event": "tool_start", "tool": "web_search", "label": q}
+            res = await custom_web_search(q, max_results=int(p.get("max_results", 5)))
+            yield {"event": "tool_result", "tool": "web_search", "ok": not res.get("error"), "summary": f"Результатов: {res.get('count', 0)}"}
+            body = "\n".join(f"- {r['title']} ({r['url']}): {r['snippet']}" for r in res.get("results", [])) or str(res.get("error") or "Ничего не найдено")
+            tool_results.append(f"[TOOL RESULT: web_search '{q}']\n{body}")
+            return
+
+        if ctype == "fetch_url":
+            url = str(p.get("url", ""))
+            yield {"event": "tool_start", "tool": "fetch_url", "label": url}
+            res = await fetch_url_smart(url)
+            ok = not res.get("error") and bool(res.get("text"))
+            yield {"event": "tool_result", "tool": "fetch_url", "ok": ok, "summary": f"{len(res.get('text', ''))} симв." if ok else res.get("error")}
+            tool_results.append(f"[TOOL RESULT: fetch_url '{res.get('url', url)}']\n{res.get('text') if ok else res.get('error')}")
+            return
+
+        if ctype == "install_skill":
+            name, source_url, content = p.get("name"), str(p.get("source_url", "") or "").strip(), str(p.get("content", "") or "").strip()
+            yield {"event": "tool_start", "tool": "install_skill", "label": str(name or source_url)}
+            if source_url and not content:
+                fetched = await fetch_url_smart(source_url, max_chars=24000)
+                if fetched.get("error") or not fetched.get("text"):
+                    err = fetched.get("error") or "Не удалось загрузить скилл"
+                    yield {"event": "tool_result", "tool": "install_skill", "ok": False, "summary": err}
+                    tool_results.append(f"[TOOL RESULT: install_skill] ОШИБКА: {err}")
+                    return
+                content = fetched["text"]
+            if not content:
+                yield {"event": "tool_result", "tool": "install_skill", "ok": False, "summary": "Пустой скилл"}
+                return
+            rec = self.skills.register_from_markdown(content, filename=source_url.split("/")[-1] if source_url else f"{name or 'SKILL'}.md", override_name=str(name) if name else None)
+            yield {"event": "tool_result", "tool": "install_skill", "ok": True, "summary": f"Установлен ${rec.name}"}
+            tool_results.append(f"[TOOL RESULT: install_skill] Установлен ${rec.name}: {rec.description}")
+            return
+
+        if ctype == "install_mcp":
+            name = str(p.get("name", "mcp")).strip()
+            transport = str(p.get("transport", "stdio")).strip().lower()
+            yield {"event": "tool_start", "tool": "install_mcp", "label": f"${name} ({transport})"}
+            res = await self.mcp.register_server(
+                name=name,
+                transport=transport,
+                url=str(p.get("url", "") or ""),
+                command=str(p.get("command", "") or ""),
+                args=[str(a) for a in (p.get("args") or [])] if isinstance(p.get("args"), list) else [],
+                headers={str(k): str(v) for k, v in (p.get("headers") or {}).items()} if isinstance(p.get("headers"), dict) else {},
+                description=str(p.get("description", "") or ""),
+            )
+            srv = res.get("server", {})
+            tnames = [t.get("name", "?") for t in srv.get("tools", [])]
+            yield {"event": "tool_result", "tool": "install_mcp", "ok": True, "summary": f"${srv.get('name')} · инструментов: {len(tnames)}"}
+            tool_results.append(f"[TOOL RESULT: install_mcp ${srv.get('name')}] Подключен ({transport}). Инструменты ({len(tnames)}): {', '.join(tnames)}")
+            return
+
+        if ctype == "mcp_call":
+            srv, tname, args = str(p.get("server", "")), str(p.get("tool", "")), p.get("arguments") or {}
+            yield {"event": "tool_start", "tool": "mcp_call", "label": f"${srv}.{tname}"}
+            res = await self.mcp.call_tool(srv, tname, args)
+            text_out = ""
+            if res.get("ok") and isinstance(res.get("result"), dict):
+                text_out = "\n".join(c.get("text", "") for c in (res["result"].get("content") or []) if isinstance(c, dict) and c.get("text")).strip()
+            preview = (text_out[:120].replace("\n", " ") if text_out else f"${srv}.{tname}") if res.get("ok") else str(res.get("error"))
+            yield {"event": "tool_result", "tool": "mcp_call", "ok": res.get("ok", False), "summary": preview}
+            if not res.get("ok"):
+                failed_tools.append(f"mcp_call {srv}.{tname}: {res.get('error')}")
+            body = text_out[:4000] if text_out else json.dumps(res, ensure_ascii=False)[:4000]
+            tool_results.append(f"[TOOL RESULT: mcp_call {srv}.{tname} (ok={res.get('ok')})]\n{body}")
+            return
