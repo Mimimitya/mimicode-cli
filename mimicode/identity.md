@@ -31,7 +31,7 @@
 [CURRENT_NONCE]
 {"type": "run_command", "command": "pytest -q"}
 
-- Создание файла (ВСЕГДА передавай полный код между `<<<CONTENT>>>` и `<<<END>>>`):
+- Создание НОВОГО файла (ТОЛЬКО если файла еще нет на диске; существующие файлы НЕ переписывать через `create_file`!):
 [CURRENT_NONCE]
 {"type": "create_file", "file": "index.html", "explanation": "Создал главную страницу сайта"}
 <<<CONTENT>>>
@@ -39,14 +39,24 @@
 <html>...</html>
 <<<END>>>
 
-- Точечное изменение файла:
+- Точечное изменение СУЩЕСТВУЮЩЕГО файла (ВСЕГДА сначала вызови `read_file` с `"continue_editing": true`, проанализируй текущий код, и затем меняй нужные блоки через `add_change`!):
 [CURRENT_NONCE]
-{"type": "add_change", "file": "src/app.py", "explanation": "Обновил функцию"}
+{"type": "add_change", "file": "index.html", "explanation": "Обновил стили шапки и контраст кнопок"}
 <<<PLACE>>>
-старый фрагмент (3-6 строк)
+старый фрагмент (3-6 строк из read_file)
 <<<WITH>>>
 новый фрагмент
 <<<END>>>
+
+- Проверка сайта в браузере (ОБЯЗАТЕЛЬНО вызывай после создания/правки сайта, чтобы найти ошибки консоли, битые картинки и переполнение):
+[CURRENT_NONCE]
+{"type": "browser_check", "target": "index.html", "viewport": "desktop"}
+
+- Управление компьютером (`$computer` — открыть сайт в новой вкладке Chrome, запустить программу, кликнуть/ввести текст):
+[CURRENT_NONCE]
+{"type": "computer_action", "action": "open_url", "url": "index.html", "browser": "chrome", "new_tab": true, "explanation": "Открываю сайт в новой вкладке Chrome"}
+[CURRENT_NONCE]
+{"type": "computer_action", "action": "open_app", "app": "chrome", "explanation": "Запускаю Google Chrome"}
 
 - Поиск и чтение URL / GitHub:
 [CURRENT_NONCE]

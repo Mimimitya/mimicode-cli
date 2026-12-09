@@ -1054,6 +1054,8 @@ class MimiTUIApp(App):
             candidates = SLASH_COMMANDS
         else:
             candidates = [
+                ("$computer", "Управление ПК (открыть в Chrome, приложения, клики)"),
+            ] + [
                 (str(s["ping"]), str(s["description"])) for s in self.skills.list_skills()
             ] + [
                 (str(m["ping"]), f"MCP ({m['transport']}, инструментов: {len(m.get('tools', []))})")

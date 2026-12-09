@@ -242,8 +242,18 @@ class WorkspaceTools:
             target, rel = self._resolve_path(cfg, file_path)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
-        existing = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-        diff_text = "".join(difflib.unified_diff(existing.splitlines(keepends=True), content.splitlines(keepends=True), fromfile=f"a/{rel}" if existing else "/dev/null", tofile=f"b/{rel}", n=2))
+        if target.exists() and target.stat().st_size > 0:
+            line_cnt = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+            return {
+                "ok": False,
+                "error": (
+                    f"Файл {rel} УЖЕ СУЩЕСТВУЕТ ({line_cnt} строк). "
+                    "Запрещено переписывать существующий файл с нуля через create_file! "
+                    "Сначала вызови read_file для анализа текущего кода, затем внеси точечные правки через add_change (<<<PLACE>>>...<<<WITH>>>...<<<END>>>)."
+                ),
+            }
+        existing = ""
+        diff_text = "".join(difflib.unified_diff([], content.splitlines(keepends=True), fromfile="/dev/null", tofile=f"b/{rel}", n=2))
         if cfg.permission_mode == "ASK_MODE":
             pid = f"patch_{uuid.uuid4().hex[:8]}"
             patch = PendingPatch(pid, "create_file", rel, explanation, diff_text, content=content)

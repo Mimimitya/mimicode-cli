@@ -5,6 +5,8 @@ import time
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from . import MODEL_DISPLAY_NAME
+from .browser_engine import BuiltinBrowserEngine
+from .computer_use import ComputerUseEngine
 from .config import CLIConfig, IDENTITY_PATH
 from .context_store import ContextStore
 from .engine import GraphiteEngine
@@ -32,6 +34,8 @@ class AgentOrchestrator:
         self.tools = tools
         self.skills = skills
         self.mcp = mcp
+        self.browser = BuiltinBrowserEngine()
+        self.computer = ComputerUseEngine()
 
     def _build_system_prompt(self, cfg: CLIConfig, nonce: str, user_message: str, plan_mode: bool) -> str:
         identity = (
@@ -346,6 +350,46 @@ class AgentOrchestrator:
             tnames = [t.get("name", "?") for t in srv.get("tools", [])]
             yield {"event": "tool_result", "tool": "install_mcp", "ok": True, "summary": f"${srv.get('name')} · инструментов: {len(tnames)}"}
             tool_results.append(f"[TOOL RESULT: install_mcp ${srv.get('name')}] Подключен ({transport}). Инструменты ({len(tnames)}): {', '.join(tnames)}")
+            return
+
+        if ctype == "browser_check":
+            target = str(p.get("target", "index.html"))
+            vp = str(p.get("viewport", "desktop")).lower()
+            actions = p.get("actions") if isinstance(p.get("actions"), list) else None
+            yield {"event": "tool_start", "tool": "browser_check", "label": f"{target} ({vp})"}
+            res = await self.browser.inspect_page(cfg, target=target, viewport=vp, actions=actions)
+            if not res.get("ok"):
+                err = str(res.get("error", "Ошибка браузера"))
+                yield {"event": "tool_result", "tool": "browser_check", "ok": False, "summary": err}
+                tool_results.append(f"[TOOL RESULT: browser_check '{target}'] ОШИБКА: {err}")
+                return
+            issues = res.get("issues", [])
+            summary = "Верстка чистая" if not issues else f"Найдено проблем: {len(issues)}"
+            yield {"event": "tool_result", "tool": "browser_check", "ok": len(issues) == 0, "summary": summary}
+            if issues:
+                yield {"_tool_error": True}
+            tool_results.append(
+                f"[TOOL RESULT: browser_check '{target}' ({vp})]\n"
+                f"Title: {res.get('title')}\nScrollSize: {res.get('audit', {}).get('scrollSize')}\n"
+                f"Issues ({len(issues)}): " + ("; ".join(issues) if issues else "Нет дефектов.")
+            )
+            return
+
+        if ctype == "computer_action":
+            act = str(p.get("action", "open_url"))
+            expl = str(p.get("explanation", act))
+            yield {"event": "tool_start", "tool": "computer_action", "label": f"$computer: {expl}"}
+            res = await self.computer.execute_action(cfg, p)
+            yield {
+                "event": "tool_result",
+                "tool": "computer_action",
+                "ok": res.get("ok", False),
+                "summary": res.get("summary") if res.get("ok") else res.get("error"),
+            }
+            tool_results.append(
+                f"[TOOL RESULT: computer_action '{act}']\n"
+                f"{res.get('summary') if res.get('ok') else res.get('error')}"
+            )
             return
 
         if ctype == "mcp_call":

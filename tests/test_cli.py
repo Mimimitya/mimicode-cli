@@ -57,6 +57,27 @@ def test_parser_and_tools(tmp_path: Path) -> None:
     rec = sm.register_from_markdown("---\nname: demo\ndescription: Test skill\n---\nBody", "SKILL.md")
     assert len(sm.resolve_mentions("Используй $demo")) == 1
 
+    # Verify create_file REFUSES to overwrite existing files (enforces read_file + add_change)
+    import asyncio
+    from mimicode.context_store import ContextStore
+    from mimicode.engine import GraphiteEngine
+    from mimicode.tools import WorkspaceTools
+
+    eng = GraphiteEngine()
+    ctx = ContextStore(eng, path=tmp_path / "ctx.json")
+    wt = WorkspaceTools(eng, ctx)
+    cfg = CLIConfig(workspace_path=str(tmp_path), permission_mode="FULL_PERMISSION")
+    (tmp_path / "existing.html").write_text("<h1>Old</h1>\n", encoding="utf-8")
+
+    async def check_guard() -> None:
+        r_block = await wt.apply_or_queue_create(cfg, "existing.html", "rewrite", "<h1>New</h1>")
+        assert r_block["ok"] is False and "УЖЕ СУЩЕСТВУЕТ" in r_block["error"]
+        r_patch = await wt.apply_or_queue_change(cfg, "existing.html", "fix", "<h1>Old</h1>", "<h1>Fixed</h1>")
+        assert r_patch["ok"] is True
+        assert "<h1>Fixed</h1>" in (tmp_path / "existing.html").read_text(encoding="utf-8")
+
+    asyncio.run(check_guard())
+
 
 def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
     import asyncio
