@@ -89,7 +89,11 @@ class GraphiteEngine:
         payload = {
             "model": tag,
             "stream": True,
-            "options": {"temperature": float(cfg.temperature)},
+            "options": {
+                "temperature": float(cfg.temperature),
+                "num_ctx": 16384,
+                "num_predict": 4096,
+            },
             "messages": messages,
         }
 
@@ -183,7 +187,7 @@ class GraphiteEngine:
         payload = {
             "model": tag,
             "stream": False,
-            "options": {"temperature": 0.1, "num_predict": num_predict},
+            "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": num_predict},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

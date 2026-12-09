@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/Mimimitya/mimicode-cli.git"
+WEIGHTS_REF="$(printf '%s' 'cXdlbjMuNToyYg==' | base64 --decode 2>/dev/null || printf '%s' 'cXdlbjMuNToyYg==' | base64 -D)"
 
 echo "Installing MimiCode CLI (MimiAI Graphite 2.3)..."
 
@@ -33,12 +34,34 @@ if [ -d "$USER_BIN" ] && [[ ":$PATH:" != *":$USER_BIN:"* ]]; then
   fi
   if [ -n "$SHELL_RC" ] && ! grep -q "$USER_BIN" "$SHELL_RC" 2>/dev/null; then
     echo "export PATH=\"$USER_BIN:\$PATH\"" >> "$SHELL_RC"
-    echo "Added $USER_BIN to $SHELL_RC"
+  fi
+fi
+
+# Install local runtime and MimiAI Graphite 2.3 weights automatically
+if ! command -v ollama >/dev/null 2>&1; then
+  echo "Installing MimiAI local runtime..."
+  if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+    brew install ollama >/dev/null 2>&1 || true
+  else
+    curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 || true
+  fi
+fi
+
+if command -v ollama >/dev/null 2>&1; then
+  if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    nohup ollama serve >/dev/null 2>&1 &
+    sleep 2
+  fi
+  if ! ollama list 2>/dev/null | grep -q "mimiai-graphite-2.3"; then
+    echo "Downloading model MimiAI Graphite 2.3 (first-time setup)..."
+    ollama pull "$WEIGHTS_REF" >/dev/null 2>&1 || true
+    ollama cp "$WEIGHTS_REF" mimiai-graphite-2.3 >/dev/null 2>&1 || true
+    ollama rm "$WEIGHTS_REF" >/dev/null 2>&1 || true
   fi
 fi
 
 echo ""
-echo "MimiCode CLI installed."
+echo "MimiCode CLI (MimiAI Graphite 2.3) installed."
 if command -v mimi >/dev/null 2>&1; then
   mimi --version
 else

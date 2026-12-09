@@ -168,6 +168,19 @@ class AgentOrchestrator:
             if had_error and iteration < max_iters:
                 continue_editing = True
                 final_answer = None
+            # If the model only emitted <plan> with zero commands/answer, nudge it to actually execute!
+            if not saw_final and not tool_results and not all_modified and iteration < max_iters:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Ты написал только план, но не вызвал ни одной команды. "
+                            f"Немедленно выполни задачу: выведи командный блок с маркером {nonce} "
+                            f"(например create_file с <<<CONTENT>>>...<<<END>>>) и завершающий блок final."
+                        ),
+                    }
+                )
+                continue
             if (not saw_final and not tool_results) or (saw_final and not continue_editing):
                 break
             messages.append({"role": "user", "content": "\n\n".join(tool_results) if tool_results else "[SYSTEM: Продолжай выполнение задачи.]"})

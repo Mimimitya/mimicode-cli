@@ -89,9 +89,22 @@ class StreamingProtocolParser:
             if cmd:
                 events.append({"event": "command", "command": cmd})
 
+        # Resilient fallback for compact local models:
+        # 1) Model wrote literal "[CURRENT_NONCE]" or bare JSON command blocks
         if total_blocks == 0:
             cleaned = re.sub(r"<plan>.*?</plan>", "", self.buffer, flags=re.DOTALL).strip()
-            if cleaned:
+            if "[CURRENT_NONCE]" in cleaned:
+                for blk in cleaned.split("[CURRENT_NONCE]")[1:]:
+                    cmd = self._parse_command_block(blk)
+                    if cmd:
+                        events.append({"event": "command", "command": cmd})
+            elif re.search(r'^\s*\{"type"\s*:', cleaned, flags=re.MULTILINE):
+                chunks = re.split(r'(?=^\s*\{"type"\s*:)', cleaned, flags=re.MULTILINE)
+                for blk in chunks:
+                    cmd = self._parse_command_block(blk)
+                    if cmd:
+                        events.append({"event": "command", "command": cmd})
+            elif cleaned:
                 events.append(
                     {
                         "event": "command",

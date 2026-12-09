@@ -774,8 +774,7 @@ class MimiTUIApp(App):
 
     def _meta_text(self) -> str:
         mode = "Авто" if self.cfg.permission_mode == "FULL_PERMISSION" else "Подтверждать"
-        core = "Rust+C++17" if has_native_core() else "Python"
-        return f"{MODEL_DISPLAY_NAME}  ·  Ядро: {core}  ·  Папка: {self.cfg.workspace_path}  ·  Файлы: {mode}"
+        return f"{MODEL_DISPLAY_NAME}  ·  Папка: {self.cfg.workspace_path}  ·  Файлы: {mode}"
 
     def _apply_theme_colors(self) -> None:
         accent = THEME_ACCENT_HEX.get(self.cfg.theme, "#FFFFFF")
