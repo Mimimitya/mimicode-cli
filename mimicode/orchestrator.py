@@ -132,6 +132,7 @@ class AgentOrchestrator:
             tool_results: List[str] = []
             continue_editing = False
             saw_final = False
+            saw_synthetic_only = False
             had_error = False
 
             async for chunk in self.engine.stream_chat(cfg, messages):
@@ -145,6 +146,8 @@ class AgentOrchestrator:
                             async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed):
                                 if tev.get("_final_meta"):
                                     saw_final = True
+                                    if tev.get("_synthetic"):
+                                        saw_synthetic_only = True
                                     continue_editing = bool(tev["continue_editing"])
                                     final_comment = tev.get("comment") or final_comment
                                     if tev.get("answer"):
@@ -163,6 +166,8 @@ class AgentOrchestrator:
                     async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed):
                         if tev.get("_final_meta"):
                             saw_final = True
+                            if tev.get("_synthetic"):
+                                saw_synthetic_only = True
                             continue_editing = bool(tev["continue_editing"])
                             final_comment = tev.get("comment") or final_comment
                             if tev.get("answer"):
@@ -205,18 +210,28 @@ class AgentOrchestrator:
                 final_answer = None
                 continue
 
-            # Guard 2: If the model only emitted <plan> with zero commands/answer, nudge it to actually execute!
-            if not saw_final and not tool_results and not all_modified and iteration < max_iters:
+            # Guard 2: If the model emitted a synthetic prose-only reply promising to inspect/edit
+            # (e.g. "Я изучаю текущий код файла index.html...") WITHOUT calling any tool, force it to execute!
+            promised_action_without_tool = (
+                saw_synthetic_only
+                and not tool_results
+                and not all_modified
+                and any(
+                    kw in full_text.lower()
+                    for kw in ("изучаю", "прочитаю", "исправлю", "внесу правки", "создам файл", "открою", "проверю")
+                )
+            )
+            if (promised_action_without_tool or (not saw_final and not tool_results and not all_modified)) and iteration < max_iters:
                 messages.append(
                     {
                         "role": "user",
                         "content": (
-                            f"Ты написал только план, но не вызвал ни одной команды. "
-                            f"Немедленно выполни задачу: выведи командный блок с маркером {nonce} "
-                            f"(сначала read_file для существующего файла или add_change / create_file) и завершающий блок final."
+                            f"[SYSTEM] Не пиши текстом, что ты собираешься сделать — немедленно вызови инструмент с маркером {nonce}! "
+                            f"Например:\n{nonce}\n{{\"type\": \"read_file\", \"file\": \"index.html\"}}\n{nonce}\n{{\"type\": \"final\", \"continue_editing\": true, \"answer\": null, \"modified_files\": []}}"
                         ),
                     }
                 )
+                final_answer = None
                 continue
             if (not saw_final and not tool_results) or (saw_final and not continue_editing):
                 break
@@ -255,7 +270,13 @@ class AgentOrchestrator:
     ) -> AsyncGenerator[Dict[str, Any], None]:
         ctype, p = cmd.type, cmd.payload
         if ctype == "final":
-            yield {"_final_meta": True, "continue_editing": bool(p.get("continue_editing", False)), "comment": p.get("comment"), "answer": p.get("answer")}
+            yield {
+                "_final_meta": True,
+                "_synthetic": bool(p.get("_synthetic", False)),
+                "continue_editing": bool(p.get("continue_editing", False)),
+                "comment": p.get("comment"),
+                "answer": p.get("answer"),
+            }
             return
 
         if ctype == "list_files":

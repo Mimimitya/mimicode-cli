@@ -116,6 +116,7 @@ class StreamingProtocolParser:
                                 "comment": "Ответ модели.",
                                 "answer": cleaned,
                                 "modified_files": [],
+                                "_synthetic": True,
                             },
                             raw=cleaned,
                         ),

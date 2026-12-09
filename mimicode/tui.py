@@ -1003,7 +1003,7 @@ class MimiTUIApp(App):
             yield Button("Новый чат", id="btn-main-new", classes="bottom-btn")
             yield Button("Папка", id="btn-main-folder", classes="bottom-btn")
             yield Static(
-                "/ — команды  ·  /permissions — права  ·  /config — настройки  ·  Ctrl+C — выход",
+                "/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход",
                 id="status-line",
             )
 
@@ -1447,7 +1447,7 @@ class MimiTUIApp(App):
                 )
             self._busy = False
             status_bar.update(
-                "/ — команды  ·  /permissions — права  ·  /config — настройки  ·  Ctrl+C — выход"
+                "/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"
             )
             self.query_one("#prompt-input", Input).focus()
 
