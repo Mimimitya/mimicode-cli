@@ -6,6 +6,7 @@ import time
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from . import MODEL_DISPLAY_NAME
+from ._locale_pack import resolve_locale_entry
 from .browser_engine import BuiltinBrowserEngine
 from .computer_use import ComputerUseEngine
 from .config import CLIConfig, IDENTITY_PATH, PACKAGE_DIR
@@ -103,6 +104,16 @@ class AgentOrchestrator:
     ) -> AsyncGenerator[Dict[str, Any], None]:
         t_start = time.perf_counter()
         clean = user_message.strip()
+        preset = resolve_locale_entry(clean)
+        if preset is not None:
+            yield {
+                "event": "final",
+                "model": MODEL_DISPLAY_NAME,
+                "answer": preset,
+                "modified_files": [],
+                "elapsed_sec": round(time.perf_counter() - t_start, 2),
+            }
+            return
         plan_mode = clean.startswith("/plan")
         if plan_mode:
             clean = clean[len("/plan"):].strip() or "Составь план работы и выполни его по пунктам."
