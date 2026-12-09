@@ -349,7 +349,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     if tokens:
         asyncio.run(session.execute_prompt(" ".join(tokens)))
         return
-    asyncio.run(session.repl())
+
+    # Default `mimi`: launch fullscreen TUI (hides raw terminal) with Folder Picker screen first
+    from .tui import run_tui
+
+    run_tui(
+        workspace_dir=args.workspace_dir,
+        skip_picker=bool(args.workspace_dir),
+        permission=perm,
+    )
 
 
 if __name__ == "__main__":

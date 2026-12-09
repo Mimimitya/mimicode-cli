@@ -58,9 +58,29 @@ def test_parser_and_tools(tmp_path: Path) -> None:
     assert len(sm.resolve_mentions("Используй $demo")) == 1
 
 
+def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
+    import asyncio
+    from mimicode.tui import FolderPickerScreen, MIMIAI_BANNER, MimiTUIApp
+
+    assert "███" in MIMIAI_BANNER
+
+    async def run() -> None:
+        app = MimiTUIApp(initial_dir=str(tmp_path), skip_picker=False)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            assert isinstance(app.screen, FolderPickerScreen)
+            await pilot.click("#btn-open")
+            await pilot.pause()
+            assert not isinstance(app.screen, FolderPickerScreen)
+            assert Path(app.cfg.workspace_path).resolve() == tmp_path.resolve()
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     test_nda_no_vendor_leaks()
     test_config_customization()
     with tempfile.TemporaryDirectory() as td:
         test_parser_and_tools(Path(td))
+        test_tui_fullscreen_and_picker(Path(td))
     print("ALL_CLI_TESTS_PASSED")
