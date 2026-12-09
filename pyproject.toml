@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mimicode-cli"
+version = "2.3.0"
+description = "MimiCode CLI — локальный ИИ-агент разработки на базе MimiAI Graphite 2.3 (Windows, macOS, Linux)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27.0",
+    "pydantic>=2.9.0",
+    "beautifulsoup4>=4.12.3",
+    "rich>=13.7.0",
+]
+
+[project.scripts]
+mimi = "mimicode.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mimicode*"]
+
+[tool.setuptools.package-data]
+mimicode = ["identity.md"]
