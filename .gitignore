@@ -1,11 +1,7 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-dist/
-build/
-.venv/
-venv/
+node_modules/
+native-core/target/
 .mimicode/
 .env
 .DS_Store
 Thumbs.db
+*.log

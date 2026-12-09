@@ -1,0 +1,29 @@
+{
+  "name": "mimicode-cli",
+  "version": "2.3.0",
+  "description": "MimiCode CLI — кроссплатформенный ИИ-агент разработки на базе MimiAI Graphite 2.3 (Node.js + Rust + C++)",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "mimi": "./bin/mimi.js"
+  },
+  "scripts": {
+    "build:native": "node scripts/build-native.mjs",
+    "postinstall": "node scripts/build-native.mjs",
+    "test": "node tests/test_cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "scripts/",
+    "native-core/Cargo.toml",
+    "native-core/build.rs",
+    "native-core/src/",
+    "native-core/cpp/",
+    "README.md",
+    "LICENSE"
+  ]
+}
