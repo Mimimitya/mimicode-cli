@@ -5,7 +5,7 @@
 
 ## Установка одной командой
 
-### macOS и Linux
+### macOS и Linux (RECOMMENDED)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install.sh | bash
 ```
@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install
 irm https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install.ps1 | iex
 ```
 
-### Через npm
+### Через npm (RECOMMENDED)
 ```bash
 npm install -g git+https://github.com/Mimimitya/mimicode-cli.git
 ```
