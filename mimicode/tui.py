@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 from rich.syntax import Syntax
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DirectoryTree, Input, Markdown, Select, Static, Switch
+from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, Select, Static, Switch
+from textual.widgets.option_list import Option
 
 from . import MODEL_DISPLAY_NAME, __version__
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
@@ -40,6 +45,86 @@ THEME_ACCENT_HEX = {
     "amber": "#FBBF24",
     "minimal": "#D4D4D8",
 }
+
+SLASH_COMMANDS: List[Tuple[str, str]] = [
+    ("/plan", "Пошаговый план и выполнение"),
+    ("/permissions", "Разрешения на правки файлов (auto / ask)"),
+    ("/skill", "Авто-установка скилла по ссылке GitHub или файлу"),
+    ("/mcp", "Авто-подключение MCP-сервера по ссылке или команде"),
+    ("/folder", "Выбрать или создать папку проекта"),
+    ("/config", "Настройки и кастомизация CLI"),
+    ("/skills", "Список установленных $скиллов"),
+    ("/mcps", "Список подключенных $mcp серверов"),
+    ("/doctor", "Диагностика MimiAI Graphite 2.3"),
+    ("/context", "Состояние памяти context.json"),
+    ("/clear", "Очистить экран чата"),
+    ("/exit", "Выход"),
+]
+
+
+def pick_folder_native_os(initial_dir: Path) -> Optional[Path]:
+    """Opens the native OS folder chooser (Windows Explorer, macOS Finder, Linux Zenity/Tk)."""
+    # 1. macOS Finder via AppleScript
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        try:
+            res = subprocess.run(
+                ["osascript", "-e", 'POSIX path of (choose folder with prompt "Выберите папку проекта")'],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            out = res.stdout.strip()
+            if out:
+                return Path(out).resolve()
+        except Exception:
+            pass
+
+    # 2. Linux zenity / kdialog
+    if sys.platform.startswith("linux"):
+        if shutil.which("zenity"):
+            try:
+                res = subprocess.run(
+                    ["zenity", "--file-selection", "--directory", f"--filename={initial_dir}/"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return Path(res.stdout.strip()).resolve()
+            except Exception:
+                pass
+        if shutil.which("kdialog"):
+            try:
+                res = subprocess.run(
+                    ["kdialog", "--getexistingdirectory", str(initial_dir)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return Path(res.stdout.strip()).resolve()
+            except Exception:
+                pass
+
+    # 3. Cross-platform Tkinter native folder dialog (Windows Explorer native dialog on Win10/11)
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.askdirectory(
+            initialdir=str(initial_dir),
+            title="MimiAI — Выберите папку проекта",
+            mustexist=False,
+        )
+        root.destroy()
+        if picked:
+            return Path(picked).resolve()
+    except Exception:
+        pass
+    return None
 
 
 class FolderOnlyTree(DirectoryTree):
@@ -97,6 +182,13 @@ class FolderPickerScreen(Screen[Path]):
         width: 12;
         margin-right: 1;
         background: #1E1E24;
+        color: #FFFFFF;
+        border: none;
+    }
+    #btn-sys-explorer {
+        width: 24;
+        margin-left: 1;
+        background: #232329;
         color: #FFFFFF;
         border: none;
     }
@@ -164,6 +256,7 @@ class FolderPickerScreen(Screen[Path]):
             with Horizontal(id="picker-nav"):
                 yield Button(".. Вверх", id="btn-up")
                 yield Input(value=str(self.selected_dir), id="picker-path", placeholder="Путь к папке проекта")
+                yield Button("Проводник системы", id="btn-sys-explorer")
             yield FolderOnlyTree(str(self.current_root), id="folder-tree")
             with Horizontal(id="create-row"):
                 yield Input(placeholder="Имя новой папки внутри выбранной...", id="new-folder-input")
@@ -189,6 +282,25 @@ class FolderPickerScreen(Screen[Path]):
             tree.path = str(parent)
             tree.reload()
             self.query_one("#picker-path", Input).value = str(parent)
+
+    @on(Button.Pressed, "#btn-sys-explorer")
+    def _on_sys_explorer(self) -> None:
+        self._launch_native_picker()
+
+    @work(exclusive=True)
+    async def _launch_native_picker(self) -> None:
+        err = self.query_one("#picker-error", Static)
+        err.update("Открываю системный проводник...")
+        loop = asyncio.get_running_loop()
+        picked = await loop.run_in_executor(None, pick_folder_native_os, self.selected_dir)
+        err.update("")
+        if picked:
+            self.selected_dir = picked
+            self.current_root = picked
+            self.query_one("#picker-path", Input).value = str(picked)
+            tree = self.query_one("#folder-tree", FolderOnlyTree)
+            tree.path = str(picked)
+            tree.reload()
 
     @on(Button.Pressed, "#btn-create")
     def _on_create(self) -> None:
@@ -233,6 +345,75 @@ class FolderPickerScreen(Screen[Path]):
     @on(Button.Pressed, "#btn-quit")
     def _on_quit(self) -> None:
         self.app.exit()
+
+
+class PermissionsModal(ModalScreen[Optional[str]]):
+    """Modal for /permissions: choose FULL_PERMISSION (auto) or ASK_MODE (confirm each edit)."""
+
+    CSS = """
+    PermissionsModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.8);
+    }
+    #perm-box {
+        width: 68;
+        max-width: 92%;
+        height: auto;
+        background: #121216;
+        padding: 1 3;
+    }
+    #perm-title {
+        color: #FFFFFF;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #perm-desc {
+        color: #A1A1AA;
+        margin-bottom: 1;
+    }
+    .perm-choice {
+        width: 100%;
+        margin-bottom: 1;
+        background: #1E1E24;
+        color: #FFFFFF;
+        border: none;
+    }
+    #perm-auto {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "close", "Закрыть")]
+
+    def __init__(self, current_mode: str) -> None:
+        super().__init__()
+        self.current_mode = current_mode
+
+    def compose(self) -> ComposeResult:
+        cur_label = "Без разрешений (Авто)" if self.current_mode == "FULL_PERMISSION" else "С подтверждением (Ask)"
+        with Vertical(id="perm-box"):
+            yield Static("Разрешения на правки (/permissions)", id="perm-title")
+            yield Static(f"Текущий режим: {cur_label}", id="perm-desc")
+            yield Button("Без разрешений — применять правки сразу (FULL_PERMISSION)", id="perm-auto", classes="perm-choice")
+            yield Button("Запрашивать разрешение — показывать diff перед правкой (ASK_MODE)", id="perm-ask", classes="perm-choice")
+            yield Button("Отмена", id="perm-cancel", classes="perm-choice")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#perm-auto")
+    def _choose_auto(self) -> None:
+        self.dismiss("FULL_PERMISSION")
+
+    @on(Button.Pressed, "#perm-ask")
+    def _choose_ask(self) -> None:
+        self.dismiss("ASK_MODE")
+
+    @on(Button.Pressed, "#perm-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(None)
 
 
 class PatchConfirmModal(ModalScreen[bool]):
@@ -510,6 +691,19 @@ class MimiTUIApp(App):
         padding: 1 2;
         margin: 1 0;
     }
+    #cmd-popup {
+        display: none;
+        height: auto;
+        max-height: 11;
+        background: #141418;
+        color: #FFFFFF;
+        border: none;
+        margin: 0 2 0 2;
+        padding: 0 1;
+    }
+    #cmd-popup.visible {
+        display: block;
+    }
     #input-bar {
         height: auto;
         background: #0B0B0D;
@@ -566,13 +760,14 @@ class MimiTUIApp(App):
             yield Static(MIMIAI_BANNER, id="top-logo")
             yield Static(self._meta_text(), id="top-meta")
         yield VerticalScroll(id="chat-scroll")
+        yield OptionList(id="cmd-popup")
         with Vertical(id="input-bar"):
             yield Input(
-                placeholder="Напишите задачу... (/plan, /skill <url>, /mcp <url>, /config, /folder, /exit)",
+                placeholder="Напишите задачу... (введите / для списка команд или $ для расширений)",
                 id="prompt-input",
             )
         yield Static(
-            f"Enter — отправить  ·  /folder — выбрать папку  ·  /config — кастомизация  ·  /help — команды  ·  Ctrl+C — выход",
+            "Enter — отправить  ·  / — команды  ·  /permissions — права  ·  /folder — папка  ·  Ctrl+C — выход",
             id="status-line",
         )
 
@@ -586,6 +781,8 @@ class MimiTUIApp(App):
         self.query_one("#top-meta", Static).update(self._meta_text())
 
     def on_mount(self) -> None:
+        self._ac_tokens: List[str] = []
+        self._ac_prefix_start: int = 0
         self._apply_theme_colors()
         if not self.skip_picker:
             self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path)), self._on_folder_picked)
@@ -617,9 +814,104 @@ class MimiTUIApp(App):
         )
         scroll.scroll_end(animate=False)
 
+    @on(Input.Changed, "#prompt-input")
+    def _on_input_changed(self, event: Input.Changed) -> None:
+        self._update_command_popup(event.value)
+
+    def _update_command_popup(self, text: str) -> None:
+        popup = self.query_one("#cmd-popup", OptionList)
+        match = re.search(r"(?:^|\s)([/$])([a-zA-Z0-9_-]*)$", text)
+        if not match:
+            popup.remove_class("visible")
+            popup.clear_options()
+            self._ac_tokens = []
+            return
+
+        prefix = match.group(1)
+        query = match.group(2).lower()
+        self._ac_prefix_start = len(text) - len(match.group(2)) - 1
+
+        if prefix == "/":
+            candidates = SLASH_COMMANDS
+        else:
+            candidates = [
+                (str(s["ping"]), str(s["description"])) for s in self.skills.list_skills()
+            ] + [
+                (str(m["ping"]), f"MCP ({m['transport']}, инструментов: {len(m.get('tools', []))})")
+                for m in self.mcp.list_servers()
+            ]
+
+        filtered = [(tok, desc) for tok, desc in candidates if tok.lower()[1:].startswith(query)]
+        if not filtered:
+            popup.remove_class("visible")
+            popup.clear_options()
+            self._ac_tokens = []
+            return
+
+        popup.clear_options()
+        self._ac_tokens = []
+        for tok, desc in filtered[:10]:
+            self._ac_tokens.append(tok)
+            popup.add_option(Option(f"{tok:<16} {desc}", id=tok))
+        popup.highlighted = 0
+        popup.add_class("visible")
+
+    def _apply_popup_selection(self, index: Optional[int] = None) -> bool:
+        popup = self.query_one("#cmd-popup", OptionList)
+        if not popup.has_class("visible") or not self._ac_tokens:
+            return False
+        idx = popup.highlighted if index is None else index
+        if idx is None or idx < 0 or idx >= len(self._ac_tokens):
+            idx = 0
+        chosen = self._ac_tokens[idx]
+        inp = self.query_one("#prompt-input", Input)
+        prefix_text = inp.value[: self._ac_prefix_start]
+        inp.value = f"{prefix_text}{chosen} "
+        inp.cursor_position = len(inp.value)
+        popup.remove_class("visible")
+        popup.clear_options()
+        self._ac_tokens = []
+        inp.focus()
+        return True
+
+    @on(OptionList.OptionSelected, "#cmd-popup")
+    def _on_popup_clicked(self, event: OptionList.OptionSelected) -> None:
+        self._apply_popup_selection(event.option_index)
+
+    def on_key(self, event: events.Key) -> None:
+        popup = self.query_one("#cmd-popup", OptionList)
+        if not popup.has_class("visible") or not self._ac_tokens:
+            return
+        if event.key == "down":
+            popup.action_cursor_down()
+            event.stop()
+            event.prevent_default()
+        elif event.key == "up":
+            popup.action_cursor_up()
+            event.stop()
+            event.prevent_default()
+        elif event.key == "tab":
+            if self._apply_popup_selection():
+                event.stop()
+                event.prevent_default()
+        elif event.key == "escape":
+            popup.remove_class("visible")
+            popup.clear_options()
+            self._ac_tokens = []
+            event.stop()
+            event.prevent_default()
+
     @on(Input.Submitted, "#prompt-input")
     def _on_submit(self, event: Input.Submitted) -> None:
+        popup = self.query_one("#cmd-popup", OptionList)
         text = event.value.strip()
+        # If user typed a partial slash token like "/per" and hit Enter, autocomplete first
+        if popup.has_class("visible") and self._ac_tokens and text not in self._ac_tokens:
+            if self._apply_popup_selection():
+                return
+        popup.remove_class("visible")
+        popup.clear_options()
+        self._ac_tokens = []
         if not text or self._busy:
             return
         event.input.value = ""
@@ -636,6 +928,33 @@ class MimiTUIApp(App):
             return
         if cmd == "/folder":
             self.action_change_folder()
+            return
+        if cmd in ("/permissions", "/perm"):
+            if len(parts) >= 2 and parts[1].lower() in ("auto", "full", "off", "full_permission"):
+                self.cfg.permission_mode = "FULL_PERMISSION"
+                save_config(self.cfg)
+                self._apply_theme_colors()
+                scroll.mount(Static("Разрешения: правки применяются сразу без запросов (FULL_PERMISSION).", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+                return
+            if len(parts) >= 2 and parts[1].lower() in ("ask", "on", "confirm", "ask_mode"):
+                self.cfg.permission_mode = "ASK_MODE"
+                save_config(self.cfg)
+                self._apply_theme_colors()
+                scroll.mount(Static("Разрешения: запрашивать подтверждение diff перед каждой правкой (ASK_MODE).", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+                return
+
+            def _after_perm(mode: Optional[str]) -> None:
+                if mode in ("FULL_PERMISSION", "ASK_MODE"):
+                    self.cfg.permission_mode = mode  # type: ignore[assignment]
+                    save_config(self.cfg)
+                    self._apply_theme_colors()
+                    label = "без запросов (FULL_PERMISSION)" if mode == "FULL_PERMISSION" else "с подтверждением diff (ASK_MODE)"
+                    scroll.mount(Static(f"Режим разрешений обновлен: {label}.", classes="msg-sys"))
+                    scroll.scroll_end(animate=False)
+
+            self.push_screen(PermissionsModal(self.cfg.permission_mode), _after_perm)
             return
         if cmd == "/clear":
             await scroll.remove_children()
@@ -803,6 +1122,8 @@ class MimiTUIApp(App):
             scroll.mount(Static(f"Неизвестный параметр: {k}", classes="msg-err"))
             return
         save_config(self.cfg)
+        self._ac_tokens: List[str] = []
+        self._ac_prefix_start: int = 0
         self._apply_theme_colors()
         scroll.mount(Static(f"Сохранено: {k} = {v}", classes="msg-sys"))
         scroll.scroll_end(animate=False)

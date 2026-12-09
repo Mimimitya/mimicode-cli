@@ -287,6 +287,18 @@ class MimiCLI:
         if cmd == "/mcp" and len(parts) == 1:
             console.print("[dim]Использование: /mcp <ссылка на документацию / GitHub / JSON-конфиг / команда>[/dim]")
             return True
+        if cmd in ("/permissions", "/perm"):
+            arg = parts[1].lower() if len(parts) >= 2 else ""
+            if arg in ("auto", "full", "off", "full_permission"):
+                self.cfg.permission_mode = "FULL_PERMISSION"
+            elif arg in ("ask", "on", "confirm", "ask_mode"):
+                self.cfg.permission_mode = "ASK_MODE"
+            else:
+                self.cfg.permission_mode = "ASK_MODE" if self.cfg.permission_mode == "FULL_PERMISSION" else "FULL_PERMISSION"
+            save_config(self.cfg)
+            label = "Без запросов (FULL_PERMISSION)" if self.cfg.permission_mode == "FULL_PERMISSION" else "С подтверждением diff (ASK_MODE)"
+            console.print(f"[{self._p()['ok']}]Разрешения:[/{self._p()['ok']}] {label}")
+            return True
         if cmd == "/config":
             if len(parts) == 1:
                 self._print_config_table()

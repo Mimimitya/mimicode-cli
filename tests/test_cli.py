@@ -65,14 +65,30 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
     assert "███" in MIMIAI_BANNER
 
     async def run() -> None:
+        from textual.widgets import Input, OptionList
+
         app = MimiTUIApp(initial_dir=str(tmp_path), skip_picker=False)
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause()
             assert isinstance(app.screen, FolderPickerScreen)
+            assert app.screen.query_one("#btn-sys-explorer") is not None
             await pilot.click("#btn-open")
             await pilot.pause()
             assert not isinstance(app.screen, FolderPickerScreen)
             assert Path(app.cfg.workspace_path).resolve() == tmp_path.resolve()
+
+            # Test Discord-style "/" popup appears above input
+            inp = app.query_one("#prompt-input", Input)
+            inp.value = "/per"
+            await pilot.pause()
+            popup = app.query_one("#cmd-popup", OptionList)
+            assert popup.has_class("visible") and popup.option_count >= 1
+
+            # Test /permissions ask switches permission_mode cleanly
+            inp.value = "/permissions ask"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.cfg.permission_mode == "ASK_MODE"
 
     asyncio.run(run())
 
