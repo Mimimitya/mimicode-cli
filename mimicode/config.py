@@ -67,7 +67,7 @@ class CLIConfig:
     show_tool_logs: bool = True
     auto_update: bool = True
     temperature: float = 0.2
-    max_iterations: int = 18
+    max_iterations: int = 35
     max_file_raw_tokens: int = 5000
     max_context_tokens: int = 5000
     max_read_lines: int = 350

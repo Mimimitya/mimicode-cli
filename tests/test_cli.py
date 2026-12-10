@@ -160,10 +160,69 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_error_recovery_does_not_abort(tmp_dir: Path) -> None:
+    import asyncio
+    import re
+    from mimicode.engine import StreamChunk
+    from mimicode.orchestrator import AgentOrchestrator
+    from mimicode.context_store import ContextStore
+    from mimicode.tools import WorkspaceTools
+    from mimicode.skills_manager import SkillsManager
+    from mimicode.mcp_manager import MCPManager
+
+    class FakeMCP(MCPManager):
+        async def call_tool(self, server_name: str, tool_name: str, arguments: dict) -> dict:
+            if tool_name == "script_read":
+                return {"ok": False, "error": "Script not found at path: Server/Missing"}
+            return {"ok": True, "result": {"content": [{"type": "text", "text": "OK: Map rebuilt cleanly"}]}}
+
+    class FakeEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream_chat(self, cfg, messages):
+            self.calls += 1
+            m = re.search(r"@@CMD_[A-Za-z0-9]+@@", messages[0]["content"])
+            nonce = m.group(0) if m else "@@CMD_TEST@@"
+            if self.calls == 1:
+                txt = (
+                    "<plan>1. Проверить скрипт.</plan>\n"
+                    f"{nonce}\n"
+                    '{"type": "mcp_call", "server": "Roblox_Studio", "tool": "script_read", "arguments": {"path": "Server/Missing"}}\n'
+                    f"{nonce}\n"
+                    '{"type": "final", "continue_editing": false, "answer": "Не удалось из-за ошибки."}'
+                )
+            else:
+                assert "SYSTEM RECOVERY" in messages[-1]["content"]
+                txt = (
+                    "<plan>1. Обойти ошибку через execute_luau.</plan>\n"
+                    f"{nonce}\n"
+                    '{"type": "mcp_call", "server": "Roblox_Studio", "tool": "execute_luau", "arguments": {"code": "print(1)"}}\n'
+                    f"{nonce}\n"
+                    '{"type": "final", "continue_editing": false, "answer": "Карта исправлена и пересобрана."}'
+                )
+            yield StreamChunk(delta=txt, done=True, input_tokens=10, output_tokens=10)
+
+    async def run() -> None:
+        cfg = CLIConfig(workspace_path=str(tmp_dir), max_iterations=10)
+        eng = FakeEngine()
+        cs = ContextStore(eng)
+        orch = AgentOrchestrator(eng, cs, WorkspaceTools(eng, cs), SkillsManager(), FakeMCP())
+        finals = []
+        async for ev in orch.run_stream(cfg, "Исправь карту в студии"):
+            if ev.get("event") == "final":
+                finals.append(ev)
+        assert eng.calls == 2, f"Expected recovery turn 2, got {eng.calls}"
+        assert finals and "Карта исправлена" in finals[-1]["answer"]
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     test_nda_no_vendor_leaks()
     test_config_customization()
     with tempfile.TemporaryDirectory() as td:
         test_parser_and_tools(Path(td))
+        test_error_recovery_does_not_abort(Path(td))
         test_tui_fullscreen_and_picker(Path(td))
     print("ALL_CLI_TESTS_PASSED")

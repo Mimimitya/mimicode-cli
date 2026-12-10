@@ -156,10 +156,14 @@ class AgentOrchestrator:
 
         final_comment: Optional[str] = None
         all_modified: List[Dict[str, str]] = []
+        completed_actions: List[str] = []
         rejected: List[str] = []
         failed: List[str] = []
+        error_counts: Dict[str, int] = {}
         final_answer: Optional[str] = None
-        max_iters = max(1, min(25, int(cfg.max_iterations)))
+        max_iters = max(30, min(50, int(cfg.max_iterations)))
+        consecutive_error_turns = 0
+        recovery_nudges = 0
 
         for iteration in range(1, max_iters + 1):
             parser = StreamingProtocolParser(nonce=nonce)
@@ -169,6 +173,7 @@ class AgentOrchestrator:
             saw_final = False
             saw_synthetic_only = False
             had_error = False
+            had_success = False
 
             async for chunk in self.engine.stream_chat(cfg, messages):
                 if chunk.error:
@@ -178,7 +183,18 @@ class AgentOrchestrator:
                     full_text += chunk.delta
                     for ev in parser.feed(chunk.delta):
                         if ev["event"] == "command":
-                            async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed, swarm_board=swarm_board, swarm_agent=swarm_agent):
+                            async for tev in self._handle_command(
+                                cfg,
+                                ev["command"],
+                                tool_results,
+                                all_modified,
+                                completed_actions,
+                                rejected,
+                                failed,
+                                error_counts,
+                                swarm_board=swarm_board,
+                                swarm_agent=swarm_agent,
+                            ):
                                 if tev.get("_final_meta"):
                                     saw_final = True
                                     if tev.get("_synthetic"):
@@ -189,6 +205,8 @@ class AgentOrchestrator:
                                         final_answer = tev["answer"]
                                 elif tev.get("_tool_error"):
                                     had_error = True
+                                elif tev.get("_tool_ok"):
+                                    had_success = True
                                 else:
                                     yield tev
                         else:
@@ -198,7 +216,18 @@ class AgentOrchestrator:
 
             for ev in parser.finalize():
                 if ev["event"] == "command":
-                    async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed, swarm_board=swarm_board, swarm_agent=swarm_agent):
+                    async for tev in self._handle_command(
+                        cfg,
+                        ev["command"],
+                        tool_results,
+                        all_modified,
+                        completed_actions,
+                        rejected,
+                        failed,
+                        error_counts,
+                        swarm_board=swarm_board,
+                        swarm_agent=swarm_agent,
+                    ):
                         if tev.get("_final_meta"):
                             saw_final = True
                             if tev.get("_synthetic"):
@@ -209,15 +238,59 @@ class AgentOrchestrator:
                                 final_answer = tev["answer"]
                         elif tev.get("_tool_error"):
                             had_error = True
+                        elif tev.get("_tool_ok"):
+                            had_success = True
                         else:
                             yield tev
                 else:
                     yield ev
 
             messages.append({"role": "assistant", "content": full_text})
-            if had_error and iteration < max_iters:
+
+            if had_success:
+                consecutive_error_turns = 0
+            elif had_error:
+                consecutive_error_turns += 1
+
+            # Never stop just because a tool returned an error during refactoring/execution:
+            # force recovery unless we've hit 8 consecutive pure-error turns with zero progress.
+            if had_error and iteration < max_iters and consecutive_error_turns < 8:
                 continue_editing = True
                 final_answer = None
+                tool_results.append(
+                    "[SYSTEM RECOVERY] На этом шаге возникли ошибки инструментов, но задачу НЕЛЬЗЯ останавливать! "
+                    "Проанализируй ошибку, исправь её или проигнорируй неработающий путь/инструмент и реши задачу другим способом. "
+                    "Продолжай действовать, пока цель пользователя не будет полностью выполнена."
+                )
+
+            # Catch premature give-up answers where the model tries to quit after an error instead of working around it
+            if (
+                saw_final
+                and not continue_editing
+                and final_answer
+                and failed
+                and recovery_nudges < 3
+                and iteration < max_iters
+            ):
+                low_ans = final_answer.lower()
+                giveup_markers = (
+                    "не удалось",
+                    "не могу продолж",
+                    "из-за ошибк",
+                    "возникла ошибк",
+                    "ошибки инструментов",
+                    "задача не завершена",
+                    "невозможно выполн",
+                )
+                if any(m in low_ans for m in giveup_markers):
+                    recovery_nudges += 1
+                    continue_editing = True
+                    final_answer = None
+                    tool_results.append(
+                        f"[SYSTEM RECOVERY] Не сдавайся и не завершай задачу из-за ошибки! "
+                        f"Обойди проблему другим путём, проигнорируй сломанный шаг или исправь его и доведи задачу до конца. "
+                        f"Используй инструменты с маркером {nonce}."
+                    )
 
             # Guard 1: If the model dumped raw HTML/code into chat instead of editing files on disk, REJECT and force real file tools!
             dumped_code_in_chat = (
@@ -279,10 +352,13 @@ class AgentOrchestrator:
         if not answer:
             if all_modified:
                 answer = "Изменения записаны на диск: " + ", ".join(f"`{m['file']}`" for m in all_modified) + "."
+            elif completed_actions:
+                recent = completed_actions[-6:]
+                answer = "Выполнены действия:\n- " + "\n- ".join(recent)
             elif rejected:
                 answer = "Изменения отклонены пользователем: " + ", ".join(f"`{f}`" for f in rejected) + "."
             elif failed:
-                answer = "Задача не завершена из-за ошибок:\n- " + "\n- ".join(failed[-3:])
+                answer = "Не удалось выполнить шаги после нескольких попыток:\n- " + "\n- ".join(failed[-3:])
             else:
                 answer = "Работа завершена без изменений в файлах."
 
@@ -294,14 +370,28 @@ class AgentOrchestrator:
             "elapsed_sec": round(time.perf_counter() - t_start, 2),
         }
 
+    def _error_hint(self, sig: str, error_counts: Dict[str, int]) -> str:
+        error_counts[sig] = error_counts.get(sig, 0) + 1
+        if error_counts[sig] >= 2:
+            return (
+                "\n[ПОДСКАЗКА: Этот вызов уже падал повторно — проигнорируй этот путь/инструмент "
+                "и реши задачу другим доступным способом!]"
+            )
+        return (
+            "\n[ПОДСКАЗКА: Это рабочая ошибка — НЕ останавливай задачу! "
+            "Проверь реальные пути/состояние, исправь ошибку или обойди её другим способом и продолжай.]"
+        )
+
     async def _handle_command(
         self,
         cfg: CLIConfig,
         cmd: ParsedCommand,
         tool_results: List[str],
         modified_files: List[Dict[str, str]],
+        completed_actions: List[str],
         rejected_files: List[str],
         failed_tools: List[str],
+        error_counts: Dict[str, int],
         swarm_board: Any = None,
         swarm_agent: Any = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -329,8 +419,14 @@ class AgentOrchestrator:
             fp, lines = str(p.get("file", "")), p.get("lines")
             yield {"event": "tool_start", "tool": "read_file", "label": fp}
             res = await self.tools.read_file(cfg, fp, lines=lines)
-            yield {"event": "tool_result", "tool": "read_file", "ok": res.get("ok", False), "summary": f"{res.get('mode')} ({res.get('total_lines', 0)} строк)" if res.get("ok") else res.get("error")}
-            tool_results.append(f"[TOOL RESULT: read_file {fp}]\n{res.get('content') if res.get('ok') else res.get('error')}")
+            ok = bool(res.get("ok", False))
+            yield {"event": "tool_result", "tool": "read_file", "ok": ok, "summary": f"{res.get('mode')} ({res.get('total_lines', 0)} строк)" if ok else res.get("error")}
+            if ok:
+                yield {"_tool_ok": True}
+                tool_results.append(f"[TOOL RESULT: read_file {fp}]\n{res.get('content')}")
+            else:
+                yield {"_tool_error": True}
+                tool_results.append(f"[TOOL RESULT: read_file {fp}] ОШИБКА: {res.get('error')}{self._error_hint(f'read_file:{fp}', error_counts)}")
             return
 
         if ctype == "search_code":
@@ -338,6 +434,8 @@ class AgentOrchestrator:
             yield {"event": "tool_start", "tool": "search_code", "label": q}
             res = self.tools.search_code(cfg, q, glob=p.get("glob"))
             yield {"event": "tool_result", "tool": "search_code", "ok": res.get("ok", False), "summary": f"Совпадений: {res.get('count', 0)}"}
+            if res.get("ok", False):
+                yield {"_tool_ok": True}
             tool_results.append(f"[TOOL RESULT: search_code '{q}']\n" + ("\n".join(res.get("matches", [])) or "Ничего не найдено."))
             return
 
@@ -345,8 +443,18 @@ class AgentOrchestrator:
             command = str(p.get("command", ""))
             yield {"event": "tool_start", "tool": "run_command", "label": command}
             res = await self.tools.run_command(cfg, command)
-            yield {"event": "tool_result", "tool": "run_command", "ok": res.get("ok", False), "summary": f"exit {res.get('exit_code')}"}
-            tool_results.append(f"[TOOL RESULT: run_command `{command}` (exit={res.get('exit_code')})]\n{res.get('output')}")
+            ok = bool(res.get("ok", False))
+            yield {"event": "tool_result", "tool": "run_command", "ok": ok, "summary": f"exit {res.get('exit_code')}"}
+            if ok:
+                yield {"_tool_ok": True}
+                completed_actions.append(f"run_command `{command}`")
+                tool_results.append(f"[TOOL RESULT: run_command `{command}` (exit={res.get('exit_code')})]\n{res.get('output')}")
+            else:
+                yield {"_tool_error": True}
+                tool_results.append(
+                    f"[TOOL RESULT: run_command `{command}` (exit={res.get('exit_code')})]\n{res.get('output')}"
+                    f"{self._error_hint(f'run_command:{command[:60]}', error_counts)}"
+                )
             return
 
         if ctype in ("add_change", "create_file"):
@@ -363,13 +471,15 @@ class AgentOrchestrator:
                 failed_tools.append(f"{ctype} {fp}: {err}")
                 yield {"event": "tool_result", "tool": ctype, "ok": False, "summary": err}
                 yield {"_tool_error": True}
-                tool_results.append(f"[TOOL RESULT: {ctype} {fp}] ОШИБКА: {err}")
+                tool_results.append(f"[TOOL RESULT: {ctype} {fp}] ОШИБКА: {err}{self._error_hint(f'{ctype}:{fp}', error_counts)}")
                 return
             if res.get("status") == "pending_approval":
                 yield {"event": "patch_pending", "patch": res["patch"]}
                 decided = await self.tools.wait_for_patch_decision(res["patch_obj"])
                 if decided.status == "approved":
                     modified_files.append({"file": decided.file, "summary": expl})
+                    completed_actions.append(f"{ctype} `{decided.file}`: {expl}")
+                    yield {"_tool_ok": True}
                     yield {"event": "patch_applied", "file": decided.file}
                     tool_results.append(f"[TOOL RESULT: {ctype} {decided.file}] Подтверждено и записано.")
                 else:
@@ -378,6 +488,8 @@ class AgentOrchestrator:
                     tool_results.append(f"[TOOL RESULT: {ctype} {decided.file}] Отклонено пользователем.")
                 return
             modified_files.append({"file": res["file"], "summary": expl})
+            completed_actions.append(f"{ctype} `{res['file']}`: {expl}")
+            yield {"_tool_ok": True}
             yield {"event": "patch_applied", "file": res["file"], "bytes": res.get("bytes", 0)}
             tool_results.append(f"[TOOL RESULT: {ctype} {res['file']}] Записано ({res.get('bytes', 0)} байт).")
             return
@@ -466,16 +578,23 @@ class AgentOrchestrator:
             expl = str(p.get("explanation", act))
             yield {"event": "tool_start", "tool": "computer_action", "label": f"$computer: {expl}"}
             res = await self.computer.execute_action(cfg, p)
+            ok = bool(res.get("ok", False))
             yield {
                 "event": "tool_result",
                 "tool": "computer_action",
-                "ok": res.get("ok", False),
-                "summary": res.get("summary") if res.get("ok") else res.get("error"),
+                "ok": ok,
+                "summary": res.get("summary") if ok else res.get("error"),
             }
-            tool_results.append(
-                f"[TOOL RESULT: computer_action '{act}']\n"
-                f"{res.get('summary') if res.get('ok') else res.get('error')}"
-            )
+            if ok:
+                yield {"_tool_ok": True}
+                completed_actions.append(f"$computer `{act}`: {expl}")
+                tool_results.append(f"[TOOL RESULT: computer_action '{act}']\n{res.get('summary')}")
+            else:
+                yield {"_tool_error": True}
+                tool_results.append(
+                    f"[TOOL RESULT: computer_action '{act}'] ОШИБКА: {res.get('error')}"
+                    f"{self._error_hint(f'computer:{act}', error_counts)}"
+                )
             return
 
         if ctype == "team_message" and swarm_board is not None and swarm_agent is not None:
@@ -498,13 +617,20 @@ class AgentOrchestrator:
             srv, tname, args = str(p.get("server", "")), str(p.get("tool", "")), p.get("arguments") or {}
             yield {"event": "tool_start", "tool": "mcp_call", "label": f"${srv}.{tname}"}
             res = await self.mcp.call_tool(srv, tname, args)
+            ok = bool(res.get("ok", False))
             text_out = ""
-            if res.get("ok") and isinstance(res.get("result"), dict):
+            if ok and isinstance(res.get("result"), dict):
                 text_out = "\n".join(c.get("text", "") for c in (res["result"].get("content") or []) if isinstance(c, dict) and c.get("text")).strip()
-            preview = (text_out[:120].replace("\n", " ") if text_out else f"${srv}.{tname}") if res.get("ok") else str(res.get("error"))
-            yield {"event": "tool_result", "tool": "mcp_call", "ok": res.get("ok", False), "summary": preview}
-            if not res.get("ok"):
-                failed_tools.append(f"mcp_call {srv}.{tname}: {res.get('error')}")
+            preview = (text_out[:120].replace("\n", " ") if text_out else f"${srv}.{tname}") if ok else str(res.get("error"))
+            yield {"event": "tool_result", "tool": "mcp_call", "ok": ok, "summary": preview}
             body = text_out[:4000] if text_out else json.dumps(res, ensure_ascii=False)[:4000]
-            tool_results.append(f"[TOOL RESULT: mcp_call {srv}.{tname} (ok={res.get('ok')})]\n{body}")
+            if ok:
+                yield {"_tool_ok": True}
+                completed_actions.append(f"MCP `${srv}.{tname}`: {preview[:90]}")
+                tool_results.append(f"[TOOL RESULT: mcp_call {srv}.{tname} (ok=True)]\n{body}")
+            else:
+                failed_tools.append(f"mcp_call {srv}.{tname}: {res.get('error')}")
+                yield {"_tool_error": True}
+                hint = self._error_hint(f"mcp:{srv}.{tname}", error_counts)
+                tool_results.append(f"[TOOL RESULT: mcp_call {srv}.{tname} (ok=False)]\n{body}{hint}")
             return
