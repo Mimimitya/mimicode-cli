@@ -1304,7 +1304,7 @@ class MimiTUIApp(App):
     """
 
     BINDINGS = [
-        Binding("ctrl+c", "quit", "Выход", priority=True),
+        Binding("ctrl+c", "copy_or_quit", "Копировать / Выход", priority=True),
         Binding("ctrl+o", "change_folder", "Сменить папку"),
     ]
 
@@ -1414,6 +1414,36 @@ class MimiTUIApp(App):
         self.query_one("#top-meta", Static).update(self._meta_text())
         self._post_welcome()
         self.query_one("#prompt-input", ChatTextArea).focus()
+
+    def action_copy_or_quit(self) -> None:
+        """If text is selected (in input or with mouse on screen), Ctrl+C copies it; otherwise exits."""
+        selected = ""
+        focused = self.focused
+        if isinstance(focused, TextArea) and focused.selected_text:
+            selected = focused.selected_text
+        if not selected:
+            try:
+                selected = self.screen.get_selected_text() or ""
+            except Exception:
+                selected = ""
+        if selected:
+            if not copy_text_to_clipboard(selected):
+                try:
+                    self.copy_to_clipboard(selected)
+                except Exception:
+                    pass
+            try:
+                self.screen.clear_selection()
+            except Exception:
+                pass
+            try:
+                sb = self.query_one("#status-line", Static)
+                sb.update("Скопировано в буфер обмена")
+                self.set_timer(1.5, lambda: sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"))
+            except Exception:
+                pass
+            return
+        self.exit()
 
     def action_change_folder(self) -> None:
         self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
