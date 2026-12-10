@@ -253,14 +253,14 @@ class AgentOrchestrator:
                 consecutive_error_turns += 1
 
             # Never stop just because a tool returned an error during refactoring/execution:
-            # force recovery unless we've hit 8 consecutive pure-error turns with zero progress.
+            # force the model itself to diagnose and fix the error unless it hits 8 consecutive pure-error turns.
             if had_error and iteration < max_iters and consecutive_error_turns < 8:
                 continue_editing = True
                 final_answer = None
                 tool_results.append(
-                    "[SYSTEM RECOVERY] На этом шаге возникли ошибки инструментов, но задачу НЕЛЬЗЯ останавливать! "
-                    "Проанализируй ошибку, исправь её или проигнорируй неработающий путь/инструмент и реши задачу другим способом. "
-                    "Продолжай действовать, пока цель пользователя не будет полностью выполнена."
+                    "[SYSTEM RECOVERY] Инструмент вернул ошибку. Ты обязан САМ разобраться в причине и исправить её! "
+                    "Посмотри текст ошибки, вызови нужные инструменты чтобы устранить проблему (или обойти её другим способом), "
+                    "и доведи задачу пользователя до конца. НЕ останавливайся."
                 )
 
             # Catch premature give-up answers where the model tries to quit after an error instead of working around it
@@ -617,29 +617,6 @@ class AgentOrchestrator:
             srv, tname, args = str(p.get("server", "")), str(p.get("tool", "")), p.get("arguments") or {}
             yield {"event": "tool_start", "tool": "mcp_call", "label": f"${srv}.{tname}"}
             res = await self.mcp.call_tool(srv, tname, args)
-            # Auto-recover when Roblox Studio (or similar MCP) is stuck in Play mode
-            if not res.get("ok") and "play mode" in str(res.get("error", "")).lower():
-                srv_obj = self.mcp.servers.get(srv) or next(
-                    (s for s in self.mcp.servers.values() if s.name.lower() == srv.lower()), None
-                )
-                stop_tool = next(
-                    (t for t in (srv_obj.tools if srv_obj else []) if t.get("name") == "start_stop_play"), None
-                )
-                if stop_tool:
-                    props = (stop_tool.get("inputSchema") or {}).get("properties") or {}
-                    stop_args: Dict[str, Any] = {}
-                    if "mode" in props:
-                        stop_args["mode"] = "stop"
-                    elif "is_start" in props:
-                        stop_args["is_start"] = False
-                    else:
-                        stop_args["mode"] = "stop"
-                    if "studio_id" in props and isinstance(args, dict) and args.get("studio_id"):
-                        stop_args["studio_id"] = args["studio_id"]
-                    yield {"event": "tool_start", "tool": "mcp_call", "label": f"${srv}.start_stop_play (авто-выход из Play mode)"}
-                    await self.mcp.call_tool(srv, "start_stop_play", stop_args)
-                    await asyncio.sleep(1.2)
-                    res = await self.mcp.call_tool(srv, tname, args)
             ok = bool(res.get("ok", False))
             text_out = ""
             if ok and isinstance(res.get("result"), dict):
@@ -655,7 +632,5 @@ class AgentOrchestrator:
                 failed_tools.append(f"mcp_call {srv}.{tname}: {res.get('error')}")
                 yield {"_tool_error": True}
                 hint = self._error_hint(f"mcp:{srv}.{tname}", error_counts)
-                if "play mode" in str(res.get("error", "")).lower():
-                    hint += "\n[ПОДСКАЗКА: Студия в режиме Play! Вызови start_stop_play чтобы остановить Play mode, затем повтори редактирование.]"
                 tool_results.append(f"[TOOL RESULT: mcp_call {srv}.{tname} (ok=False)]\n{body}{hint}")
             return
