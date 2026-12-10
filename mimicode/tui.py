@@ -32,6 +32,7 @@ from .skills_manager import SkillsManager
 from .swarm_engine import SwarmBoard, SwarmCoordinator
 from .tools import WorkspaceTools
 from .updater import apply_incremental_update, check_for_updates
+from .voice import VoiceDictationEngine
 
 MIMIAI_BANNER = (
     "███╗   ███╗██╗███╗   ███╗██╗ █████╗ ██╗\n"
@@ -1268,6 +1269,22 @@ class MimiTUIApp(App):
     #cmd-popup.visible {
         display: block;
     }
+    #voice-banner {
+        display: none;
+        height: auto;
+        background: #2B1014;
+        color: #FF8A8A;
+        text-style: bold;
+        padding: 0 2;
+        margin: 0 2;
+    }
+    #voice-banner.visible {
+        display: block;
+    }
+    #voice-banner.processing {
+        background: #1B1B24;
+        color: #E4E4E7;
+    }
     #input-bar {
         height: auto;
         background: #0B0B0D;
@@ -1306,6 +1323,7 @@ class MimiTUIApp(App):
     BINDINGS = [
         Binding("ctrl+c", "copy_or_quit", "Копировать / Выход", priority=True),
         Binding("ctrl+o", "change_folder", "Сменить папку"),
+        Binding("f8", "toggle_voice", "Голосовая диктовка", priority=True),
     ]
 
     def __init__(
@@ -1338,6 +1356,9 @@ class MimiTUIApp(App):
             mcp=self.mcp,
         )
         self.swarm_coordinator = SwarmCoordinator(self.orchestrator, self.swarm_board)
+        self.voice = VoiceDictationEngine()
+        self._voice_transcribing = False
+        self._voice_timer = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="top-header"):
@@ -1345,6 +1366,7 @@ class MimiTUIApp(App):
             yield Static(self._meta_text(), id="top-meta")
         yield VerticalScroll(id="chat-scroll")
         yield OptionList(id="cmd-popup")
+        yield Static("", id="voice-banner")
         with Vertical(id="input-bar"):
             yield ChatTextArea(
                 "",
@@ -1447,6 +1469,80 @@ class MimiTUIApp(App):
 
     def action_change_folder(self) -> None:
         self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
+
+    def _update_voice_banner(self) -> None:
+        if not self.voice.is_recording:
+            return
+        try:
+            banner = self.query_one("#voice-banner", Static)
+            sec = int(self.voice.elapsed_sec)
+            mins, rem = divmod(sec, 60)
+            filled = min(8, max(1, int(round(self.voice.level * 8))))
+            meter = "█" * filled + "░" * (8 - filled)
+            banner.update(f"● ДИКТОВКА {mins}:{rem:02d} [{meter}]  ·  Говорите... Нажмите F8 для остановки")
+        except Exception:
+            pass
+
+    def action_toggle_voice(self) -> None:
+        """Toggle voice dictation on/off with F8."""
+        if self._voice_transcribing:
+            return
+        banner = self.query_one("#voice-banner", Static)
+        if not self.voice.is_recording:
+            res = self.voice.start_recording()
+            if not res.get("ok"):
+                try:
+                    scroll = self.query_one("#chat-scroll", VerticalScroll)
+                    scroll.mount(Static(f"Голосовая диктовка: {res.get('error')}", classes="msg-err"))
+                    scroll.scroll_end(animate=False)
+                except Exception:
+                    pass
+                return
+            banner.remove_class("processing")
+            banner.add_class("visible")
+            banner.update("● ДИКТОВКА 0:00 [█░░░░░░░]  ·  Говорите... Нажмите F8 для остановки")
+            self._voice_timer = self.set_interval(0.15, self._update_voice_banner)
+        else:
+            if self._voice_timer is not None:
+                try:
+                    self._voice_timer.stop()
+                except Exception:
+                    pass
+                self._voice_timer = None
+            self._voice_transcribing = True
+            banner.add_class("processing")
+            banner.add_class("visible")
+            banner.update("Распознавание речи...")
+            self._finish_voice_dictation()
+
+    @work(exclusive=False)
+    async def _finish_voice_dictation(self) -> None:
+        banner = self.query_one("#voice-banner", Static)
+        try:
+            res = await self.voice.stop_and_transcribe(language="ru")
+            if not res.get("ok"):
+                scroll = self.query_one("#chat-scroll", VerticalScroll)
+                scroll.mount(Static(f"Диктовка: {res.get('error')}", classes="msg-err"))
+                scroll.scroll_end(animate=False)
+                return
+            text = str(res.get("text") or "").strip()
+            if text:
+                inp = self.query_one("#prompt-input", ChatTextArea)
+                prefix = " " if inp.text and not inp.text.endswith((" ", "\n")) else ""
+                inp.text = inp.text + prefix + text
+                inp.focus()
+                sb = self.query_one("#status-line", Static)
+                sb.update(f"Диктовка вставлена ({res.get('duration', 0.0):.1f}с)")
+                self.set_timer(2.0, lambda: sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"))
+            else:
+                sb = self.query_one("#status-line", Static)
+                sb.update("Речь не распознана (попробуйте говорить громче)")
+                self.set_timer(2.0, lambda: sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"))
+        finally:
+            self._voice_transcribing = False
+            banner.remove_class("visible")
+            banner.remove_class("processing")
+            banner.update("")
 
     def _mount_answer(self, scroll: VerticalScroll, answer_text: str) -> None:
         """Mounts answer prose as Markdown and every fenced code block inside a grey CodeBlockWidget with Copy button."""

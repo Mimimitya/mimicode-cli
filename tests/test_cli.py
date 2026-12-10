@@ -157,6 +157,32 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             await pilot.pause()
             app._busy = False
 
+            # Test F8 voice dictation toggle (start -> stop -> insert into prompt-input)
+            class MockVoice:
+                def __init__(self) -> None:
+                    self.is_recording = False
+                    self.elapsed_sec = 1.2
+                    self.level = 0.5
+
+                def start_recording(self) -> dict:
+                    self.is_recording = True
+                    return {"ok": True, "backend": "mock"}
+
+                async def stop_and_transcribe(self, language=None) -> dict:
+                    self.is_recording = False
+                    return {"ok": True, "text": "Сделай красивый сайт", "duration": 1.2}
+
+            app.voice = MockVoice()  # type: ignore[assignment]
+            inp.text = ""
+            await pilot.press("f8")
+            await pilot.pause()
+            assert app.voice.is_recording is True
+            assert app.query_one("#voice-banner").has_class("visible")
+            await pilot.press("f8")
+            await pilot.pause(0.2)
+            assert app.voice.is_recording is False
+            assert "Сделай красивый сайт" in inp.text
+
     asyncio.run(run())
 
 
