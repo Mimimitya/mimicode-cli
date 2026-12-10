@@ -16,10 +16,13 @@ else
 fi
 
 if command -v pipx >/dev/null 2>&1; then
-  pipx install --force "git+${REPO_URL}"
+  pipx install --force "mimicode-cli[voice] @ git+${REPO_URL}" 2>/dev/null || pipx install --force "git+${REPO_URL}"
 else
-  if ! "$PYTHON" -m pip install --upgrade "git+${REPO_URL}" 2>/dev/null; then
-    "$PYTHON" -m pip install --user --break-system-packages --upgrade "git+${REPO_URL}"
+  if ! "$PYTHON" -m pip install --upgrade "mimicode-cli[voice] @ git+${REPO_URL}" 2>/dev/null; then
+    if ! "$PYTHON" -m pip install --upgrade "git+${REPO_URL}" 2>/dev/null; then
+      "$PYTHON" -m pip install --user --break-system-packages --upgrade "mimicode-cli[voice] @ git+${REPO_URL}" 2>/dev/null || \
+      "$PYTHON" -m pip install --user --break-system-packages --upgrade "git+${REPO_URL}"
+    fi
   fi
 fi
 

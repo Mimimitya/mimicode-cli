@@ -14,7 +14,10 @@ if (-not $pythonCmd) {
     exit 1
 }
 
-& $pythonCmd.Source -m pip install --upgrade "git+$RepoUrl"
+& $pythonCmd.Source -m pip install --upgrade "mimicode-cli[voice] @ git+$RepoUrl" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    & $pythonCmd.Source -m pip install --upgrade "git+$RepoUrl"
+}
 
 $scriptsDir = & $pythonCmd.Source -c "import sysconfig; print(sysconfig.get_path('scripts'))"
 $userScriptsDir = & $pythonCmd.Source -c "import site, pathlib; print(pathlib.Path(site.getuserbase()) / 'Scripts')"
