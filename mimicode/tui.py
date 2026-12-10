@@ -16,7 +16,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, Select, Static, Switch
+from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, Select, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
 from . import MODEL_DISPLAY_NAME, __version__
@@ -134,6 +134,74 @@ def pick_folder_native_os(initial_dir: Path) -> Optional[Path]:
     except Exception:
         pass
     return None
+
+
+def read_text_from_clipboard() -> str:
+    """Reads full multi-line UTF-8 text from the OS clipboard (Windows / macOS / Linux)."""
+    try:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                for enc in ("utf-8", "cp1251", "cp866"):
+                    try:
+                        return res.stdout.decode(enc)
+                    except UnicodeDecodeError:
+                        continue
+                return res.stdout.decode("utf-8", errors="replace")
+        elif sys.platform == "darwin" and shutil.which("pbpaste"):
+            res = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=3, check=False)
+            if res.returncode == 0:
+                return res.stdout
+        else:
+            for cmd in (["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"]):
+                if shutil.which(cmd[0]):
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=3, check=False)
+                    if res.returncode == 0:
+                        return res.stdout
+    except Exception:
+        pass
+    return ""
+
+
+class ChatTextArea(TextArea):
+    """Multi-line prompt box where Enter submits, Shift+Enter adds a newline, and Ctrl+V pastes FULL text."""
+
+    class Submitted(events.Message):
+        def __init__(self, control: "ChatTextArea", value: str) -> None:
+            super().__init__()
+            self.control = control
+            self.value = value
+
+    def on_paste(self, event: events.Paste) -> None:
+        if event.text:
+            self.insert(event.text)
+            event.stop()
+            event.prevent_default()
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "ctrl+v":
+            clip = read_text_from_clipboard()
+            if clip:
+                self.insert(clip)
+                event.stop()
+                event.prevent_default()
+                return
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted(self, self.text))
+            return
+        if event.key in ("shift+enter", "ctrl+j"):
+            self.insert("\n")
+            event.stop()
+            event.prevent_default()
+            return
+        await super()._on_key(event)
 
 
 def copy_text_to_clipboard(text: str) -> bool:
@@ -666,8 +734,18 @@ class SwarmSetupModal(ModalScreen[Optional[dict]]):
                 yield Button("Запустить рой", id="sw-start")
                 yield Button("Отмена", id="sw-cancel")
 
+    def on_mount(self) -> None:
+        if self.initial_task:
+            self.query_one("#sw-min", Input).focus()
+        else:
+            self.query_one("#sw-task", Input).focus()
+
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+    @on(Input.Submitted)
+    def _on_any_submit(self) -> None:
+        self._start()
 
     @on(Button.Pressed, "#sw-cancel")
     def _cancel(self) -> None:
@@ -1193,6 +1271,7 @@ class MimiTUIApp(App):
     }
     #prompt-input {
         width: 1fr;
+        height: 4;
         background: #16161A;
         color: #FFFFFF;
         border: none;
@@ -1263,9 +1342,10 @@ class MimiTUIApp(App):
         yield VerticalScroll(id="chat-scroll")
         yield OptionList(id="cmd-popup")
         with Vertical(id="input-bar"):
-            yield Input(
-                placeholder="Напишите задачу... (введите / для списка команд или $ для расширений)",
+            yield ChatTextArea(
+                "",
                 id="prompt-input",
+                show_line_numbers=False,
             )
         with Horizontal(id="bottom-bar"):
             yield Button("Актуальные чаты", id="btn-main-chats", classes="bottom-btn")
@@ -1294,7 +1374,7 @@ class MimiTUIApp(App):
         else:
             self.active_chat = self.chat_store.create(self.cfg.workspace_path)
             self._post_welcome()
-            self.query_one("#prompt-input", Input).focus()
+            self.query_one("#prompt-input", ChatTextArea).focus()
         if self.cfg.auto_update:
             self._check_auto_update_bg()
 
@@ -1329,7 +1409,7 @@ class MimiTUIApp(App):
         self.active_chat = self.chat_store.create(self.cfg.workspace_path)
         self.query_one("#top-meta", Static).update(self._meta_text())
         self._post_welcome()
-        self.query_one("#prompt-input", Input).focus()
+        self.query_one("#prompt-input", ChatTextArea).focus()
 
     def action_change_folder(self) -> None:
         self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
@@ -1379,7 +1459,7 @@ class MimiTUIApp(App):
                 if meta_parts:
                     scroll.mount(Static(" · ".join(meta_parts), classes="msg-meta"))
         scroll.scroll_end(animate=False)
-        self.query_one("#prompt-input", Input).focus()
+        self.query_one("#prompt-input", ChatTextArea).focus()
 
     def _open_chats_modal(self) -> None:
         def _after(chat_id: Optional[str]) -> None:
@@ -1406,7 +1486,7 @@ class MimiTUIApp(App):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         await scroll.remove_children()
         self._post_welcome()
-        self.query_one("#prompt-input", Input).focus()
+        self.query_one("#prompt-input", ChatTextArea).focus()
 
     def _post_welcome(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -1420,9 +1500,9 @@ class MimiTUIApp(App):
         )
         scroll.scroll_end(animate=False)
 
-    @on(Input.Changed, "#prompt-input")
-    def _on_input_changed(self, event: Input.Changed) -> None:
-        self._update_command_popup(event.value)
+    @on(TextArea.Changed, "#prompt-input")
+    def _on_input_changed(self, event: TextArea.Changed) -> None:
+        self._update_command_popup(event.text_area.text)
 
     def _update_command_popup(self, text: str) -> None:
         popup = self.query_one("#cmd-popup", OptionList)
@@ -1472,10 +1552,10 @@ class MimiTUIApp(App):
         if idx is None or idx < 0 or idx >= len(self._ac_tokens):
             idx = 0
         chosen = self._ac_tokens[idx]
-        inp = self.query_one("#prompt-input", Input)
-        prefix_text = inp.value[: self._ac_prefix_start]
-        inp.value = f"{prefix_text}{chosen} "
-        inp.cursor_position = len(inp.value)
+        inp = self.query_one("#prompt-input", ChatTextArea)
+        prefix_text = inp.text[: self._ac_prefix_start]
+        inp.text = f"{prefix_text}{chosen} "
+        inp.move_cursor((0, len(inp.text)))
         popup.remove_class("visible")
         popup.clear_options()
         self._ac_tokens = []
@@ -1509,19 +1589,19 @@ class MimiTUIApp(App):
             event.stop()
             event.prevent_default()
 
-    @on(Input.Submitted, "#prompt-input")
-    def _on_submit(self, event: Input.Submitted) -> None:
+    @on(ChatTextArea.Submitted, "#prompt-input")
+    def _on_submit(self, event: ChatTextArea.Submitted) -> None:
         popup = self.query_one("#cmd-popup", OptionList)
         text = event.value.strip()
         # Allow /chat EVEN WHILE swarm/agent is actively working!
         if text.lower() == "/chat":
-            event.input.value = ""
+            event.control.text = ""
             popup.remove_class("visible")
             popup.clear_options()
             self._ac_tokens = []
             self.push_screen(SwarmChatModal(self.swarm_board))
             return
-        if popup.has_class("visible") and self._ac_tokens and text not in self._ac_tokens:
+        if popup.has_class("visible") and self._ac_tokens and text not in self._ac_tokens and "\n" not in text:
             if self._apply_popup_selection():
                 return
         popup.remove_class("visible")
@@ -1529,7 +1609,46 @@ class MimiTUIApp(App):
         self._ac_tokens = []
         if not text or self._busy:
             return
-        event.input.value = ""
+        event.control.text = ""
+
+        # Handle modal commands directly on UI thread (never inside an exclusive worker!)
+        parts = text.split()
+        cmd = parts[0].lower()
+        if cmd == "/swarm":
+            initial_task = text[len("/swarm") :].strip()
+
+            def _after_swarm_cfg(sw_cfg: Optional[dict]) -> None:
+                if sw_cfg:
+                    self._launch_swarm_task(sw_cfg)
+
+            self.push_screen(SwarmSetupModal(initial_task=initial_task), _after_swarm_cfg)
+            return
+        if cmd == "/folder":
+            self.action_change_folder()
+            return
+        if cmd == "/chats":
+            self._open_chats_modal()
+            return
+        if cmd == "/new":
+            self._start_new_chat()
+            return
+        if cmd == "/config" and not (len(parts) >= 4 and parts[1].lower() == "set"):
+            self.push_screen(SettingsModal(self.cfg), lambda saved: self._apply_theme_colors() if saved else None)
+            return
+        if cmd in ("/permissions", "/perm") and len(parts) == 1:
+            def _after_perm(mode: Optional[str]) -> None:
+                if mode in ("FULL_PERMISSION", "ASK_MODE"):
+                    self.cfg.permission_mode = mode  # type: ignore[assignment]
+                    save_config(self.cfg)
+                    self._apply_theme_colors()
+                    scroll = self.query_one("#chat-scroll", VerticalScroll)
+                    label = "без запросов (FULL_PERMISSION)" if mode == "FULL_PERMISSION" else "с подтверждением diff (ASK_MODE)"
+                    scroll.mount(Static(f"Режим разрешений обновлен: {label}.", classes="msg-sys"))
+                    scroll.scroll_end(animate=False)
+
+            self.push_screen(PermissionsModal(self.cfg.permission_mode), _after_perm)
+            return
+
         self._handle_input(text)
 
     @work(exclusive=True)
@@ -1775,9 +1894,9 @@ class MimiTUIApp(App):
             status_bar.update(
                 "/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"
             )
-            self.query_one("#prompt-input", Input).focus()
+            self.query_one("#prompt-input", ChatTextArea).focus()
 
-    @work(exclusive=True)
+    @work(group="swarm", exclusive=True)
     async def _launch_swarm_task(self, sw_cfg: dict) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         status_bar = self.query_one("#status-line", Static)
@@ -1826,7 +1945,7 @@ class MimiTUIApp(App):
         finally:
             self._busy = False
             status_bar.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
-            self.query_one("#prompt-input", Input).focus()
+            self.query_one("#prompt-input", ChatTextArea).focus()
 
     def _quick_set_config(self, key: str, value: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)

@@ -86,7 +86,9 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
     assert "███" in MIMIAI_BANNER
 
     async def run() -> None:
-        from textual.widgets import Input, OptionList
+        from textual import events
+        from textual.widgets import OptionList
+        from mimicode.tui import ChatTextArea
 
         app = MimiTUIApp(initial_dir=str(tmp_path), skip_picker=False)
         async with app.run_test(size=(120, 36)) as pilot:
@@ -100,15 +102,21 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             assert app.query_one("#btn-main-chats") is not None
             assert Path(app.cfg.workspace_path).resolve() == tmp_path.resolve()
 
+            # Test full multi-line paste (no truncation!)
+            inp = app.query_one("#prompt-input", ChatTextArea)
+            multi = "Строка 1\nСтрока 2\nСтрока 3\nКонец длинного текста"
+            inp.post_message(events.Paste(multi))
+            await pilot.pause()
+            assert inp.text == multi, f"Paste truncated: {inp.text!r}"
+
             # Test Discord-style "/" popup appears above input
-            inp = app.query_one("#prompt-input", Input)
-            inp.value = "/per"
+            inp.text = "/per"
             await pilot.pause()
             popup = app.query_one("#cmd-popup", OptionList)
             assert popup.has_class("visible") and popup.option_count >= 1
 
             # Test /permissions ask switches permission_mode cleanly
-            inp.value = "/permissions ask"
+            inp.text = "/permissions ask"
             await pilot.press("enter")
             await pilot.pause()
             assert app.cfg.permission_mode == "ASK_MODE"
@@ -131,7 +139,7 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             roster = build_swarm_roster(2, 4, ["Архитектор", "Фронтенд"])
             assert len(roster) == 2 and roster[0].role == "Архитектор"
 
-            inp.value = "/swarm"
+            inp.text = "/swarm"
             await pilot.press("enter")
             await pilot.pause()
             assert isinstance(app.screen, SwarmSetupModal)
@@ -141,7 +149,7 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             app._busy = True
             app.swarm_board.post("Агент-1", "Координатор", "#FFFFFF", "Начинаем работу")
             app.swarm_board.react(1, "OK")
-            inp.value = "/chat"
+            inp.text = "/chat"
             await pilot.press("enter")
             await pilot.pause()
             assert isinstance(app.screen, SwarmChatModal)
