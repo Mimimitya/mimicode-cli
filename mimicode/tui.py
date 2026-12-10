@@ -174,8 +174,12 @@ class ChatTextArea(TextArea):
     class Submitted(events.Message):
         def __init__(self, control: "ChatTextArea", value: str) -> None:
             super().__init__()
-            self.control = control
+            self._control = control
             self.value = value
+
+        @property
+        def control(self) -> "ChatTextArea":
+            return self._control
 
     def on_paste(self, event: events.Paste) -> None:
         if event.text:
