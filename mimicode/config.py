@@ -65,6 +65,7 @@ class CLIConfig:
     show_plan: bool = True
     show_timing: bool = True
     show_tool_logs: bool = True
+    auto_update: bool = True
     temperature: float = 0.2
     max_iterations: int = 10
     max_file_raw_tokens: int = 5000

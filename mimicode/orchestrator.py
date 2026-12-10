@@ -41,7 +41,14 @@ class AgentOrchestrator:
         self.browser = BuiltinBrowserEngine()
         self.computer = ComputerUseEngine()
 
-    def _build_system_prompt(self, cfg: CLIConfig, nonce: str, user_message: str, plan_mode: bool) -> str:
+    def _build_system_prompt(
+        self,
+        cfg: CLIConfig,
+        nonce: str,
+        user_message: str,
+        plan_mode: bool,
+        extra_system: Optional[str] = None,
+    ) -> str:
         identity = (
             IDENTITY_PATH.read_text(encoding="utf-8")
             .replace("[CURRENT_NONCE]", nonce)
@@ -96,6 +103,9 @@ class AgentOrchestrator:
                     mcp_lines.append(f"  - `{tname}({', '.join(sig)})`: {tdesc}")
             extras.append("\n".join(mcp_lines))
 
+        if extra_system:
+            extras.append(extra_system)
+
         return "\n\n---\n\n".join([identity, preflight_block, context_block] + extras)
 
     async def run_stream(
@@ -103,6 +113,9 @@ class AgentOrchestrator:
         cfg: CLIConfig,
         user_message: str,
         prior_history: Optional[List[Dict[str, str]]] = None,
+        extra_system: Optional[str] = None,
+        swarm_board: Any = None,
+        swarm_agent: Any = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         t_start = time.perf_counter()
         clean = user_message.strip()
@@ -135,7 +148,7 @@ class AgentOrchestrator:
             )
 
         nonce = generate_nonce()
-        system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode)
+        system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode, extra_system=extra_system)
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         if prior_history:
             messages.extend(prior_history)
@@ -165,7 +178,7 @@ class AgentOrchestrator:
                     full_text += chunk.delta
                     for ev in parser.feed(chunk.delta):
                         if ev["event"] == "command":
-                            async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed):
+                            async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed, swarm_board=swarm_board, swarm_agent=swarm_agent):
                                 if tev.get("_final_meta"):
                                     saw_final = True
                                     if tev.get("_synthetic"):
@@ -185,7 +198,7 @@ class AgentOrchestrator:
 
             for ev in parser.finalize():
                 if ev["event"] == "command":
-                    async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed):
+                    async for tev in self._handle_command(cfg, ev["command"], tool_results, all_modified, rejected, failed, swarm_board=swarm_board, swarm_agent=swarm_agent):
                         if tev.get("_final_meta"):
                             saw_final = True
                             if tev.get("_synthetic"):
@@ -289,6 +302,8 @@ class AgentOrchestrator:
         modified_files: List[Dict[str, str]],
         rejected_files: List[str],
         failed_tools: List[str],
+        swarm_board: Any = None,
+        swarm_agent: Any = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         ctype, p = cmd.type, cmd.payload
         if ctype == "final":
@@ -461,6 +476,22 @@ class AgentOrchestrator:
                 f"[TOOL RESULT: computer_action '{act}']\n"
                 f"{res.get('summary') if res.get('ok') else res.get('error')}"
             )
+            return
+
+        if ctype == "team_message" and swarm_board is not None and swarm_agent is not None:
+            to_who = str(p.get("to", "all") or "all")
+            msg_text = str(p.get("text", "") or "").strip()
+            if msg_text:
+                m = swarm_board.post(swarm_agent.name, swarm_agent.role, swarm_agent.color, msg_text, to=to_who)
+                yield {"event": "team_message_posted", "id": m.id, "sender": m.sender, "to": m.to, "text": m.text}
+                tool_results.append(f"[TOOL RESULT: team_message] Отправлено в чат команды (#{m.id}).")
+            return
+
+        if ctype == "team_react" and swarm_board is not None:
+            mid = int(p.get("message_id", 0) or 0)
+            react = str(p.get("reaction", "OK") or "OK")
+            ok = swarm_board.react(mid, react)
+            tool_results.append(f"[TOOL RESULT: team_react #{mid} {react}] ok={ok}")
             return
 
         if ctype == "mcp_call":

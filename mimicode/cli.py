@@ -358,6 +358,21 @@ def main(argv: Optional[List[str]] = None) -> None:
     if len(tokens) == 1 and tokens[0] == "doctor":
         asyncio.run(session.run_doctor())
         return
+    if len(tokens) == 1 and tokens[0] == "update":
+        from .updater import apply_incremental_update
+
+        res = asyncio.run(apply_incremental_update())
+        if res.get("ok"):
+            console.print(f"[white]{res.get('message')}[/white]")
+            if res.get("added"):
+                console.print(f"[green]+ Добавлены:[/green] {', '.join(res['added'][:10])}")
+            if res.get("modified"):
+                console.print(f"[white]~ Обновлены:[/white] {', '.join(res['modified'][:10])}")
+            if res.get("removed"):
+                console.print(f"[red]- Удалены:[/red] {', '.join(res['removed'][:10])}")
+        else:
+            console.print(f"[red]{res.get('error')}[/red]")
+        return
     if tokens:
         asyncio.run(session.execute_prompt(" ".join(tokens)))
         return

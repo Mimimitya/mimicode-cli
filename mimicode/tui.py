@@ -29,7 +29,9 @@ from .native_bridge import has_native_core
 from .orchestrator import AgentOrchestrator
 from .preflight import collect_preflight_snapshot
 from .skills_manager import SkillsManager
+from .swarm_engine import SwarmBoard, SwarmCoordinator
 from .tools import WorkspaceTools
+from .updater import apply_incremental_update, check_for_updates
 
 MIMIAI_BANNER = (
     "███╗   ███╗██╗███╗   ███╗██╗ █████╗ ██╗\n"
@@ -50,7 +52,10 @@ THEME_ACCENT_HEX = {
 
 SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/plan", "Пошаговый план и выполнение"),
+    ("/swarm", "Команда агентов (выбор мин/макс агентов и ролей)"),
+    ("/chat", "Открыть живой чат команды агентов (доступно в работе)"),
     ("/permissions", "Разрешения на правки файлов (auto / ask)"),
+    ("/update", "Инкрементальное обновление CLI (без переустановки)"),
     ("/chats", "Список актуальных чатов (продолжить общение)"),
     ("/new", "Начать новый чат в текущей папке"),
     ("/skill", "Авто-установка скилла по ссылке GitHub или файлу"),
@@ -562,6 +567,268 @@ class ChatsModal(ModalScreen[Optional[str]]):
         self.dismiss(None)
 
 
+class SwarmSetupModal(ModalScreen[Optional[dict]]):
+    """Setup GUI modal for /swarm: min agents, max agents, optional manual roles, and task."""
+
+    CSS = """
+    SwarmSetupModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.82);
+    }
+    #sw-box {
+        width: 80;
+        max-width: 92%;
+        height: auto;
+        max-height: 88%;
+        background: #121216;
+        padding: 1 3;
+    }
+    #sw-title {
+        color: #FFFFFF;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #sw-sub {
+        color: #A1A1AA;
+        margin-bottom: 1;
+    }
+    .sw-row {
+        height: 3;
+        align: left middle;
+        margin-bottom: 1;
+    }
+    .sw-label {
+        width: 30;
+        color: #D4D4D8;
+    }
+    .sw-input {
+        width: 1fr;
+        background: #1A1A22;
+        color: #FFFFFF;
+        border: none;
+    }
+    #sw-err {
+        color: #FF453A;
+        height: 1;
+    }
+    #sw-actions {
+        height: 3;
+        align: center middle;
+        margin-top: 1;
+    }
+    #sw-start {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+        border: none;
+        margin-right: 2;
+    }
+    #sw-cancel {
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Отмена")]
+
+    def __init__(self, initial_task: str = "") -> None:
+        super().__init__()
+        self.initial_task = initial_task
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sw-box"):
+            yield Static("Запуск команды агентов (/swarm)", id="sw-title")
+            yield Static("Агенты работают параллельно, общаются в /chat, ставят реакции и делят задачи.", id="sw-sub")
+            with Horizontal(classes="sw-row"):
+                yield Static("Минимум агентов (1–8)", classes="sw-label")
+                yield Input(value="2", id="sw-min", classes="sw-input")
+            with Horizontal(classes="sw-row"):
+                yield Static("Максимум агентов (1–8)", classes="sw-label")
+                yield Input(value="3", id="sw-max", classes="sw-input")
+            with Horizontal(classes="sw-row"):
+                yield Static("Роли вручную (через запятую)", classes="sw-label")
+                yield Input(
+                    placeholder="По желанию: Архитектор, Верстальщик, Тестировщик",
+                    id="sw-roles",
+                    classes="sw-input",
+                )
+            with Horizontal(classes="sw-row"):
+                yield Static("Задача для команды", classes="sw-label")
+                yield Input(
+                    value=self.initial_task,
+                    placeholder="Опишите общую задачу для роя...",
+                    id="sw-task",
+                    classes="sw-input",
+                )
+            yield Static("", id="sw-err")
+            with Horizontal(id="sw-actions"):
+                yield Button("Запустить рой", id="sw-start")
+                yield Button("Отмена", id="sw-cancel")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#sw-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#sw-start")
+    def _start(self) -> None:
+        err = self.query_one("#sw-err", Static)
+        try:
+            min_a = max(1, min(8, int(self.query_one("#sw-min", Input).value.strip() or "2")))
+            max_a = max(min_a, min(8, int(self.query_one("#sw-max", Input).value.strip() or "3")))
+        except ValueError:
+            err.update("Укажите целые числа от 1 до 8 для минимума и максимума агентов.")
+            return
+        task = self.query_one("#sw-task", Input).value.strip()
+        if not task:
+            err.update("Введите задачу для команды.")
+            return
+        roles_raw = self.query_one("#sw-roles", Input).value.strip()
+        manual_roles = [r.strip() for r in roles_raw.split(",") if r.strip()] if roles_raw else []
+        self.dismiss({"min_agents": min_a, "max_agents": max_a, "manual_roles": manual_roles, "task": task})
+
+
+class SwarmChatModal(ModalScreen[None]):
+    """Live Telegram-style team chat (/chat) — can be opened EVEN while the swarm is running."""
+
+    CSS = """
+    SwarmChatModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.85);
+    }
+    #sc-box {
+        width: 92%;
+        max-width: 112;
+        height: 88%;
+        background: #0E0E12;
+        padding: 1 2;
+    }
+    #sc-head {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #sc-title {
+        color: #FFFFFF;
+        text-style: bold;
+    }
+    #sc-roster {
+        color: #A1A1AA;
+    }
+    #sc-feed {
+        height: 1fr;
+        background: #070709;
+        padding: 1 2;
+        margin-bottom: 1;
+    }
+    .sc-msg {
+        background: #16161C;
+        padding: 1 2;
+        margin-bottom: 1;
+    }
+    .sc-msg-user {
+        background: #FFFFFF;
+        color: #000000;
+        padding: 1 2;
+        margin: 0 0 1 12;
+    }
+    .sc-reacts {
+        color: #A1A1AA;
+        margin-top: 0;
+    }
+    #sc-input-row {
+        height: 3;
+    }
+    #sc-input {
+        width: 1fr;
+        background: #1A1A22;
+        color: #FFFFFF;
+        border: none;
+        margin-right: 1;
+    }
+    #sc-close {
+        width: 16;
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "close", "Свернуть")]
+
+    def __init__(self, board: SwarmBoard) -> None:
+        super().__init__()
+        self.board = board
+        self._unsub = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sc-box"):
+            with Vertical(id="sc-head"):
+                yield Static("Чат команды (/chat) — прямой эфир агентов", id="sc-title")
+                yield Static(self._roster_text(), id="sc-roster")
+            yield VerticalScroll(id="sc-feed")
+            with Horizontal(id="sc-input-row"):
+                yield Input(placeholder="Написать команде прямо сейчас (Enter — отправить)...", id="sc-input")
+                yield Button("Свернуть (Esc)", id="sc-close")
+
+    def _roster_text(self) -> str:
+        if not self.board.agents:
+            return "Команда еще не запускалась. Введите /swarm для старта."
+        state_map = {"working": "работает", "done": "готов", "idle": "ждет", "error": "ошибка"}
+        return "  ·  ".join(f"{a.name} ({a.role}): {state_map.get(a.status, a.status)}" for a in self.board.agents)
+
+    def on_mount(self) -> None:
+        self._rebuild_feed()
+        self._unsub = self.board.subscribe(self._on_board_event)
+        self.query_one("#sc-input", Input).focus()
+
+    def on_unmount(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+
+    def _on_board_event(self, _ev: str, _payload: object) -> None:
+        try:
+            self.query_one("#sc-roster", Static).update(self._roster_text())
+            self._rebuild_feed()
+        except Exception:
+            pass
+
+    def _rebuild_feed(self) -> None:
+        feed = self.query_one("#sc-feed", VerticalScroll)
+        feed.remove_children()
+        if not self.board.messages:
+            feed.mount(Static("Сообщений пока нет. Запустите /swarm.", classes="sc-msg"))
+            return
+        for m in self.board.messages:
+            ts = time.strftime("%H:%M:%S", time.localtime(m.timestamp))
+            to_tag = f" → @{m.to}" if m.to and m.to != "all" else ""
+            reacts = "  ".join(f"[{k} {v}]" for k, v in m.reactions.items())
+            body = f"#{m.id}  {m.sender} ({m.role}){to_tag}  [{ts}]\n{m.text}"
+            if reacts:
+                body += f"\n{reacts}"
+            cls = "sc-msg-user" if m.sender == "Вы" else "sc-msg"
+            feed.mount(Static(body, classes=cls))
+        feed.scroll_end(animate=False)
+
+    @on(Input.Submitted, "#sc-input")
+    def _send_user_msg(self, event: Input.Submitted) -> None:
+        txt = event.value.strip()
+        if not txt:
+            return
+        event.input.value = ""
+        self.board.post("Вы", "Постановщик", "#FFFFFF", txt)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#sc-close")
+    def _btn_close(self) -> None:
+        self.dismiss(None)
+
+
 class PermissionsModal(ModalScreen[Optional[str]]):
     """Modal for /permissions: choose FULL_PERMISSION (auto) or ASK_MODE (confirm each edit)."""
 
@@ -979,6 +1246,7 @@ class MimiTUIApp(App):
         self.mcp = MCPManager()
         self.chat_store = ChatStore()
         self.active_chat: Optional[ChatSession] = None
+        self.swarm_board = SwarmBoard()
         self.orchestrator = AgentOrchestrator(
             engine=self.engine,
             context_store=self.context_store,
@@ -986,6 +1254,7 @@ class MimiTUIApp(App):
             skills=self.skills,
             mcp=self.mcp,
         )
+        self.swarm_coordinator = SwarmCoordinator(self.orchestrator, self.swarm_board)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="top-header"):
@@ -1026,6 +1295,27 @@ class MimiTUIApp(App):
             self.active_chat = self.chat_store.create(self.cfg.workspace_path)
             self._post_welcome()
             self.query_one("#prompt-input", Input).focus()
+        if self.cfg.auto_update:
+            self._check_auto_update_bg()
+
+    @work(exclusive=False)
+    async def _check_auto_update_bg(self) -> None:
+        info = await check_for_updates(timeout=3.0)
+        if info.get("ok") and info.get("available"):
+            res = await apply_incremental_update()
+            try:
+                scroll = self.query_one("#chat-scroll", VerticalScroll)
+                if res.get("ok") and res.get("updated"):
+                    scroll.mount(
+                        Static(
+                            f"Автообновление: {res.get('message')} ({info.get('commit_message', '')})\n"
+                            "Новые изменения подтянуты — перезапустите mimi при необходимости.",
+                            classes="msg-sys",
+                        )
+                    )
+                    scroll.scroll_end(animate=False)
+            except Exception:
+                pass
 
     def _on_folder_picked(self, picked: object) -> None:
         if picked is None:
@@ -1223,7 +1513,14 @@ class MimiTUIApp(App):
     def _on_submit(self, event: Input.Submitted) -> None:
         popup = self.query_one("#cmd-popup", OptionList)
         text = event.value.strip()
-        # If user typed a partial slash token like "/per" and hit Enter, autocomplete first
+        # Allow /chat EVEN WHILE swarm/agent is actively working!
+        if text.lower() == "/chat":
+            event.input.value = ""
+            popup.remove_class("visible")
+            popup.clear_options()
+            self._ac_tokens = []
+            self.push_screen(SwarmChatModal(self.swarm_board))
+            return
         if popup.has_class("visible") and self._ac_tokens and text not in self._ac_tokens:
             if self._apply_popup_selection():
                 return
@@ -1252,6 +1549,35 @@ class MimiTUIApp(App):
             return
         if cmd == "/new":
             self._start_new_chat()
+            return
+        if cmd == "/chat":
+            self.push_screen(SwarmChatModal(self.swarm_board))
+            return
+        if cmd == "/update":
+            scroll.mount(Static("Проверка и дельта-обновление MimiCode CLI...", classes="msg-sys"))
+            scroll.scroll_end(animate=False)
+            res = await apply_incremental_update()
+            if res.get("ok"):
+                lines = [str(res.get("message"))]
+                if res.get("added"):
+                    lines.append("+ Добавлено: " + ", ".join(res["added"][:10]))
+                if res.get("modified"):
+                    lines.append("~ Обновлено: " + ", ".join(res["modified"][:10]))
+                if res.get("removed"):
+                    lines.append("- Удалено: " + ", ".join(res["removed"][:10]))
+                scroll.mount(Static("\n".join(lines), classes="msg-sys"))
+            else:
+                scroll.mount(Static(f"Ошибка обновления: {res.get('error')}", classes="msg-err"))
+            scroll.scroll_end(animate=False)
+            return
+        if cmd == "/swarm":
+            initial_task = line[len("/swarm") :].strip()
+
+            def _after_swarm_cfg(sw_cfg: Optional[dict]) -> None:
+                if sw_cfg:
+                    self._launch_swarm_task(sw_cfg)
+
+            self.push_screen(SwarmSetupModal(initial_task=initial_task), _after_swarm_cfg)
             return
         if cmd in ("/permissions", "/perm"):
             if len(parts) >= 2 and parts[1].lower() in ("auto", "full", "off", "full_permission"):
@@ -1449,6 +1775,57 @@ class MimiTUIApp(App):
             status_bar.update(
                 "/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"
             )
+            self.query_one("#prompt-input", Input).focus()
+
+    @work(exclusive=True)
+    async def _launch_swarm_task(self, sw_cfg: dict) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        status_bar = self.query_one("#status-line", Static)
+        task = sw_cfg["task"]
+        self._busy = True
+        status_bar.update("Рой работает... Введите /chat чтобы смотреть живой чат агентов")
+        scroll.mount(Static(f"Вы (/swarm): {task}", classes="msg-user"))
+        scroll.mount(
+            Static(
+                f"Запущен /swarm (мин: {sw_cfg['min_agents']}, макс: {sw_cfg['max_agents']}). "
+                "Введите /chat в любой момент, чтобы открыть живой чат команды.",
+                classes="msg-sys",
+            )
+        )
+        scroll.scroll_end(animate=False)
+
+        def _on_ev(ev: dict) -> None:
+            etype = ev.get("event")
+            ag = ev.get("agent", "")
+            if etype == "tool_start" and self.cfg.show_tool_logs:
+                scroll.mount(Static(f"> [{ag}] {ev.get('tool')}  {ev.get('label')}", classes="msg-tool"))
+                scroll.scroll_end(animate=False)
+            elif etype == "patch_applied" and self.cfg.show_tool_logs:
+                scroll.mount(Static(f"  [{ag}] [Записано] {ev.get('file')}", classes="msg-tool"))
+                scroll.scroll_end(animate=False)
+
+        try:
+            res = await self.swarm_coordinator.run_swarm(
+                self.cfg,
+                task=task,
+                min_agents=sw_cfg["min_agents"],
+                max_agents=sw_cfg["max_agents"],
+                manual_roles=sw_cfg["manual_roles"],
+                on_event=_on_ev,
+            )
+            scroll.mount(Static(f"{MODEL_DISPLAY_NAME} · Команда ({len(res['agents'])})", classes="msg-asst-head"))
+            self._mount_answer(scroll, res.get("answer") or "Команда завершила работу.")
+            meta = []
+            if self.cfg.show_timing:
+                meta.append(f"Думали {res.get('elapsed_sec', 0):.1f} сек")
+            if res.get("modified_files"):
+                meta.append("Файлы: " + ", ".join(m.get("file", "") for m in res["modified_files"]))
+            meta.append("Откройте /chat чтобы посмотреть переписку команды")
+            scroll.mount(Static(" · ".join(meta), classes="msg-meta"))
+            scroll.scroll_end(animate=False)
+        finally:
+            self._busy = False
+            status_bar.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
             self.query_one("#prompt-input", Input).focus()
 
     def _quick_set_config(self, key: str, value: str) -> None:

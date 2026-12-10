@@ -124,6 +124,31 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             assert cb.code == "<h1>Test</h1>"
             assert cb.query_one(".cb-copy") is not None
 
+            # Test /swarm modal opens and /chat opens EVEN while _busy is True
+            from mimicode.swarm_engine import build_swarm_roster
+            from mimicode.tui import SwarmChatModal, SwarmSetupModal
+
+            roster = build_swarm_roster(2, 4, ["Архитектор", "Фронтенд"])
+            assert len(roster) == 2 and roster[0].role == "Архитектор"
+
+            inp.value = "/swarm"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, SwarmSetupModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            app._busy = True
+            app.swarm_board.post("Агент-1", "Координатор", "#FFFFFF", "Начинаем работу")
+            app.swarm_board.react(1, "OK")
+            inp.value = "/chat"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, SwarmChatModal)
+            await pilot.press("escape")
+            await pilot.pause()
+            app._busy = False
+
     asyncio.run(run())
 
 
