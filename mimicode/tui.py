@@ -44,60 +44,46 @@ MIMIAI_BANNER = (
     "╚═╝     ╚═╝╚═╝╚═╝     ╚═╝╚═╝╚═╝  ╚═╝╚═╝"
 )
 
-# Exact 6x8 pixel-art mascot from mimaiagent.pixil (#709AD1 blue, #FFC20E yellow)
-_MASCOT_PALETTE = {
-    "B": "#709AD1",
-    "Y": "#FFC20E",
-}
-_MASCOT_GRID = [
-    "B....B",
-    "B.YY.B",
-    "BBBBBB",
-    "BBBBBB",
-    "B.BB.B",
-    "BBBBBB",
-    "B.BB.B",
-    "B....B",
+# Unified 8px-tall pixel-art logo: mascot (mimaiagent.pixil) + MIMIAI wordmark on the exact same 8px grid
+_LOGO_GRID = [
+    "B....B...WW...WW..WW..WW...WW..WW...AAAA...AA",
+    "B.YY.B...WWW.WWW..WW..WWW.WWW..WW..AAAAAA..AA",
+    "BBBBBB...WWWWWWW..WW..WWWWWWW..WW..AA..AA..AA",
+    "BBBBBB...WW.W.WW..WW..WW.W.WW..WW..AA..AA..AA",
+    "B.BB.B...WW...WW..WW..WW...WW..WW..AAAAAA..AA",
+    "BBBBBB...WW...WW..WW..WW...WW..WW..AAAAAA..AA",
+    "B.BB.B...WW...WW..WW..WW...WW..WW..AA..AA..AA",
+    "B....B...WW...WW..WW..WW...WW..WW..AA..AA..AA",
 ]
 
 
 def build_mimiai_banner(accent_hex: str = "#FFFFFF") -> Text:
-    """Renders the pixel-art MimiAI mascot side-by-side with the MIMIAI block title."""
-    title_lines = MIMIAI_BANNER.splitlines()
-    mascot_rows: List[List[Tuple[str, str]]] = []
-    for y in range(0, len(_MASCOT_GRID), 2):
-        top = _MASCOT_GRID[y]
-        bot = _MASCOT_GRID[y + 1]
-        row_runs: List[Tuple[str, str]] = []
+    """Renders the unified 4-row (8px) pixel-art mascot + MIMIAI wordmark in matching style and height."""
+    palette = {
+        "B": "#709AD1",
+        "Y": "#FFC20E",
+        "W": accent_hex,
+        "A": "#709AD1",
+    }
+    out = Text()
+    for y in range(0, len(_LOGO_GRID), 2):
+        top = _LOGO_GRID[y]
+        bot = _LOGO_GRID[y + 1]
         for t_ch, b_ch in zip(top, bot):
-            tc = _MASCOT_PALETTE.get(t_ch)
-            bc = _MASCOT_PALETTE.get(b_ch)
+            tc = palette.get(t_ch)
+            bc = palette.get(b_ch)
             if tc and bc:
                 if tc == bc:
-                    row_runs.append(("█", tc))
+                    out.append("█", style=tc)
                 else:
-                    row_runs.append(("▀", f"{tc} on {bc}"))
+                    out.append("▀", style=f"{tc} on {bc}")
             elif tc:
-                row_runs.append(("▀", tc))
+                out.append("▀", style=tc)
             elif bc:
-                row_runs.append(("▄", bc))
+                out.append("▄", style=bc)
             else:
-                row_runs.append((" ", ""))
-        mascot_rows.append(row_runs)
-
-    # Center 4 mascot rows vertically alongside 6 title rows (6 cols wide x 8 half-rows tall = exact 6:8 ratio)
-    out = Text()
-    pad = " " * len(_MASCOT_GRID[0])
-    for idx, tline in enumerate(title_lines):
-        m_idx = idx - 1
-        if 0 <= m_idx < len(mascot_rows):
-            for ch, style in mascot_rows[m_idx]:
-                out.append(ch, style=style)
-        else:
-            out.append(pad)
-        out.append("  ")
-        out.append(tline, style=f"bold {accent_hex}")
-        if idx < len(title_lines) - 1:
+                out.append(" ")
+        if y < len(_LOGO_GRID) - 2:
             out.append("\n")
     return out
 
