@@ -74,20 +74,20 @@ def build_mimiai_banner(accent_hex: str = "#FFFFFF") -> Text:
             bc = _MASCOT_PALETTE.get(b_ch)
             if tc and bc:
                 if tc == bc:
-                    row_runs.append(("██", tc))
+                    row_runs.append(("█", tc))
                 else:
-                    row_runs.append(("▀▀", f"{tc} on {bc}"))
+                    row_runs.append(("▀", f"{tc} on {bc}"))
             elif tc:
-                row_runs.append(("▀▀", tc))
+                row_runs.append(("▀", tc))
             elif bc:
-                row_runs.append(("▄▄", bc))
+                row_runs.append(("▄", bc))
             else:
-                row_runs.append(("  ", ""))
+                row_runs.append((" ", ""))
         mascot_rows.append(row_runs)
 
-    # Center 4 mascot rows vertically alongside 6 title rows
+    # Center 4 mascot rows vertically alongside 6 title rows (6 cols wide x 8 half-rows tall = exact 6:8 ratio)
     out = Text()
-    pad = " " * (len(_MASCOT_GRID[0]) * 2)
+    pad = " " * len(_MASCOT_GRID[0])
     for idx, tline in enumerate(title_lines):
         m_idx = idx - 1
         if 0 <= m_idx < len(mascot_rows):
@@ -95,7 +95,7 @@ def build_mimiai_banner(accent_hex: str = "#FFFFFF") -> Text:
                 out.append(ch, style=style)
         else:
             out.append(pad)
-        out.append("   ")
+        out.append("  ")
         out.append(tline, style=f"bold {accent_hex}")
         if idx < len(title_lines) - 1:
             out.append("\n")
