@@ -205,6 +205,12 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             assert app.voice.is_recording is False
             assert "Сделай красивый сайт" in inp.text
 
+            # Test Escape cancels an active busy task and refocuses prompt input
+            app._busy = True
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app._busy is False
+
     asyncio.run(run())
 
 

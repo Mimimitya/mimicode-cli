@@ -1382,6 +1382,7 @@ class MimiTUIApp(App):
         Binding("ctrl+c", "copy_or_quit", "Копировать / Выход", priority=True),
         Binding("ctrl+o", "change_folder", "Сменить папку"),
         Binding("f8", "toggle_voice", "Голосовая диктовка", priority=True),
+        Binding("escape", "stop_current_task", "Остановить работу", priority=True),
     ]
 
     def __init__(
@@ -1540,6 +1541,58 @@ class MimiTUIApp(App):
 
     def action_change_folder(self) -> None:
         self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
+
+    def action_stop_current_task(self) -> None:
+        """Stops active agent/swarm generation on Escape so the user can immediately type a new prompt."""
+        # If a modal screen is open, dismiss it cleanly on Escape
+        if len(self.screen_stack) > 1:
+            try:
+                self.screen.dismiss(None)
+            except Exception:
+                pass
+            return
+        # Close command autocomplete popup first if visible
+        try:
+            popup = self.query_one("#cmd-popup", OptionList)
+            if popup.has_class("visible"):
+                popup.remove_class("visible")
+                popup.clear_options()
+                self._ac_tokens = []
+                return
+        except Exception:
+            pass
+        # Cancel active voice recording if running
+        if self.voice.is_recording:
+            if self._voice_timer is not None:
+                try:
+                    self._voice_timer.stop()
+                except Exception:
+                    pass
+                self._voice_timer = None
+            try:
+                self.voice.stop_recording_to_wav()
+            except Exception:
+                pass
+            try:
+                banner = self.query_one("#voice-banner", Static)
+                banner.remove_class("visible")
+                banner.remove_class("processing")
+                banner.update("")
+            except Exception:
+                pass
+            return
+        if not self._busy:
+            return
+        self.workers.cancel_group(self, "agent")
+        self.workers.cancel_group(self, "swarm")
+        self._busy = False
+        try:
+            sb = self.query_one("#status-line", Static)
+            sb.update("Остановлено (Esc) — введите новый запрос")
+            self.set_timer(2.0, lambda: sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход"))
+            self.query_one("#prompt-input", ChatTextArea).focus()
+        except Exception:
+            pass
 
     def _update_voice_banner(self) -> None:
         if not self.voice.is_recording:
@@ -1852,7 +1905,7 @@ class MimiTUIApp(App):
 
         self._handle_input(text)
 
-    @work(exclusive=True)
+    @work(group="agent", exclusive=True)
     async def _handle_input(self, line: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         parts = line.split()
@@ -2019,9 +2072,10 @@ class MimiTUIApp(App):
 
         self._busy = True
         status_bar = self.query_one("#status-line", Static)
-        status_bar.update(f"{MODEL_DISPLAY_NAME} думает...")
+        active_label = self.engine.get_display_name(self.cfg)
+        status_bar.update(f"{active_label} думает...  ·  Esc — остановить")
         scroll.mount(Static(f"Вы: {line}", classes="msg-user"))
-        scroll.mount(Static(MODEL_DISPLAY_NAME, classes="msg-asst-head"))
+        scroll.mount(Static(active_label, classes="msg-asst-head"))
         scroll.scroll_end(animate=False)
 
         t0 = time.perf_counter()
@@ -2078,6 +2132,10 @@ class MimiTUIApp(App):
                     if meta_parts:
                         scroll.mount(Static(" · ".join(meta_parts), classes="msg-meta"))
                 scroll.scroll_end(animate=False)
+        except asyncio.CancelledError:
+            scroll.mount(Static("Остановлено пользователем (Esc). Можно ввести новый запрос.", classes="msg-sys"))
+            scroll.scroll_end(animate=False)
+            raise
         finally:
             if self.active_chat and recorded_answer:
                 self.chat_store.append_message(
@@ -2103,7 +2161,7 @@ class MimiTUIApp(App):
         status_bar = self.query_one("#status-line", Static)
         task = sw_cfg["task"]
         self._busy = True
-        status_bar.update("Рой работает... Введите /chat чтобы смотреть живой чат агентов")
+        status_bar.update("Рой работает... /chat — чат  ·  Esc — остановить")
         scroll.mount(Static(f"Вы (/swarm): {task}", classes="msg-user"))
         scroll.mount(
             Static(
@@ -2143,6 +2201,10 @@ class MimiTUIApp(App):
             meta.append("Откройте /chat чтобы посмотреть переписку команды")
             scroll.mount(Static(" · ".join(meta), classes="msg-meta"))
             scroll.scroll_end(animate=False)
+        except asyncio.CancelledError:
+            scroll.mount(Static("Работа команды остановлена (Esc). Можно ввести новый запрос.", classes="msg-sys"))
+            scroll.scroll_end(animate=False)
+            raise
         finally:
             self._busy = False
             status_bar.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
