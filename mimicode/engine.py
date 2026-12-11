@@ -157,6 +157,28 @@ class GraphiteEngine:
             "error": None if ready else (err or f"Модель {label} не установлена"),
         }
 
+    async def warmup_model(self, cfg: CLIConfig) -> bool:
+        """Starts the local runtime if stopped and preloads the model into GPU/RAM so the first prompt is instant."""
+        if _resolve_cloud_runtime():
+            return True
+        tag, err = await self._resolve_runtime_tag(cfg)
+        if err or not tag:
+            return False
+        base_url = cfg.runtime_url.rstrip("/")
+        payload: Dict[str, Any] = {
+            "model": tag,
+            "prompt": "",
+            "stream": False,
+            "keep_alive": "15m",
+            "options": self.build_compute_options(cfg),
+        }
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(f"{base_url}/api/generate", json=payload)
+                return resp.status_code == 200
+        except Exception:
+            return False
+
     async def _stream_cloud_chat(
         self,
         cfg: CLIConfig,

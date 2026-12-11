@@ -1427,6 +1427,7 @@ class MimiTUIApp(App):
         try:
             await self.engine.check_health(self.cfg)
             self.query_one("#top-meta", Static).update(self._meta_text())
+            await self.engine.warmup_model(self.cfg)
         except Exception:
             pass
 
