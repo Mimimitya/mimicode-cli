@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 from rich.syntax import Syntax
+from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -42,6 +43,63 @@ MIMIAI_BANNER = (
     "██║ ╚═╝ ██║██║██║ ╚═╝ ██║██║██║  ██║██║\n"
     "╚═╝     ╚═╝╚═╝╚═╝     ╚═╝╚═╝╚═╝  ╚═╝╚═╝"
 )
+
+# Exact 6x8 pixel-art mascot from mimaiagent.pixil (#709AD1 blue, #FFC20E yellow)
+_MASCOT_PALETTE = {
+    "B": "#709AD1",
+    "Y": "#FFC20E",
+}
+_MASCOT_GRID = [
+    "B....B",
+    "B.YY.B",
+    "BBBBBB",
+    "BBBBBB",
+    "B.BB.B",
+    "BBBBBB",
+    "B.BB.B",
+    "B....B",
+]
+
+
+def build_mimiai_banner(accent_hex: str = "#FFFFFF") -> Text:
+    """Renders the pixel-art MimiAI mascot side-by-side with the MIMIAI block title."""
+    title_lines = MIMIAI_BANNER.splitlines()
+    mascot_rows: List[List[Tuple[str, str]]] = []
+    for y in range(0, len(_MASCOT_GRID), 2):
+        top = _MASCOT_GRID[y]
+        bot = _MASCOT_GRID[y + 1]
+        row_runs: List[Tuple[str, str]] = []
+        for t_ch, b_ch in zip(top, bot):
+            tc = _MASCOT_PALETTE.get(t_ch)
+            bc = _MASCOT_PALETTE.get(b_ch)
+            if tc and bc:
+                if tc == bc:
+                    row_runs.append(("██", tc))
+                else:
+                    row_runs.append(("▀▀", f"{tc} on {bc}"))
+            elif tc:
+                row_runs.append(("▀▀", tc))
+            elif bc:
+                row_runs.append(("▄▄", bc))
+            else:
+                row_runs.append(("  ", ""))
+        mascot_rows.append(row_runs)
+
+    # Center 4 mascot rows vertically alongside 6 title rows
+    out = Text()
+    pad = " " * (len(_MASCOT_GRID[0]) * 2)
+    for idx, tline in enumerate(title_lines):
+        m_idx = idx - 1
+        if 0 <= m_idx < len(mascot_rows):
+            for ch, style in mascot_rows[m_idx]:
+                out.append(ch, style=style)
+        else:
+            out.append(pad)
+        out.append("   ")
+        out.append(tline, style=f"bold {accent_hex}")
+        if idx < len(title_lines) - 1:
+            out.append("\n")
+    return out
 
 THEME_ACCENT_HEX = {
     "white": "#FFFFFF",
@@ -418,7 +476,7 @@ class FolderPickerScreen(Screen[Path]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="picker-root"):
-            yield Static(MIMIAI_BANNER, id="picker-logo")
+            yield Static(build_mimiai_banner("#FFFFFF"), id="picker-logo")
             yield Static(
                 f"{MODEL_DISPLAY_NAME}  ·  Выберите папку проекта или создайте новую",
                 id="picker-subtitle",
@@ -1376,7 +1434,7 @@ class MimiTUIApp(App):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="top-header"):
-            yield Static(MIMIAI_BANNER, id="top-logo")
+            yield Static(build_mimiai_banner(THEME_ACCENT_HEX.get(self.cfg.theme, "#FFFFFF")), id="top-logo")
             yield Static(self._meta_text(), id="top-meta")
         yield VerticalScroll(id="chat-scroll")
         yield OptionList(id="cmd-popup")
@@ -1405,7 +1463,7 @@ class MimiTUIApp(App):
 
     def _apply_theme_colors(self) -> None:
         accent = THEME_ACCENT_HEX.get(self.cfg.theme, "#FFFFFF")
-        self.query_one("#top-logo", Static).styles.color = accent
+        self.query_one("#top-logo", Static).update(build_mimiai_banner(accent))
         self.query_one("#top-meta", Static).update(self._meta_text())
 
     def on_mount(self) -> None:
