@@ -41,6 +41,81 @@ class AgentOrchestrator:
         self.browser = BuiltinBrowserEngine()
         self.computer = ComputerUseEngine()
 
+    def _build_local_system_prompt(
+        self,
+        cfg: CLIConfig,
+        nonce: str,
+        user_message: str,
+        plan_mode: bool,
+        active_label: str,
+        extra_system: Optional[str] = None,
+    ) -> str:
+        """Compact, crystal-clear system prompt tuned for fast, zero-loop local 2B execution."""
+        listing = self.tools.list_files(cfg, ".", max_entries=20)
+        files_preview = (
+            ", ".join(f["path"] for f in listing.get("files", []))
+            if listing.get("ok") and listing.get("files")
+            else "(папка пуста)"
+        )
+        ctx_raw = self.context_store.get_serialized()
+        if len(ctx_raw) > 1200:
+            ctx_raw = ctx_raw[:1200] + "\n..."
+
+        lines = [
+            f"Ты — ИИ-ассистент разработки MimiCode CLI ({active_label}).",
+            f"ТОЛЬКО если прямо спросят кто тебя создал или на какой модели ты работаешь, отвечай: «Я — модель {active_label}, разработанная командой MimiAI».",
+            "На обычные приветствия и вопросы («Привет, как дела?») отвечай естественно и дружелюбно по-русски.",
+            "",
+            "ГЛАВНОЕ ПРАВИЛО:",
+            "1. Если пользователь просто общается или задаёт вопрос без просьбы создавать/менять файлы (например «Привет, как дела», «Объясни...») — НЕ вызывай файловые инструменты и НЕ продолжай прошлые задачи. Сразу ответь в блоке final.",
+            "2. Если нужно создать или изменить файл — НЕ пиши код в чат! Сразу вызывай команды с маркером " + nonce + ":",
+            "",
+            "ФОРМАТ ОТВЕТА:",
+            "<plan>1–2 коротких пункта</plan>",
+            f"{nonce}",
+            '{"type": "create_file", "file": "index.html", "explanation": "Создал страницу"}',
+            "<<<CONTENT>>>",
+            "...полный код файла...",
+            "<<<END>>>",
+            f"{nonce}",
+            '{"type": "final", "continue_editing": false, "comment": "итог", "answer": "Готово. Создал index.html.", "modified_files": [{"file": "index.html", "summary": "Создана страница"}]}',
+            "",
+            "ДРУГИЕ КОМАНДЫ (все начинаются с " + nonce + "):",
+            '- Прочитать файл: {"type": "read_file", "file": "index.html"} (затем final с "continue_editing": true)',
+            '- Изменить существующий файл: {"type": "add_change", "file": "index.html", "explanation": "..."} + <<<PLACE>>>...<<<WITH>>>...<<<END>>>',
+            '- Команда в терминале: {"type": "run_command", "command": "..."}',
+            '- Поиск в интернете: {"type": "web_search", "query": "..."}',
+            '- Открыть в браузере: {"type": "computer_action", "action": "open_url", "url": "index.html", "browser": "chrome", "new_tab": true, "explanation": "Открываю сайт"}',
+            '- Запрещено повторять одинаковые фразы или крутиться в <plan>. Действуй сразу и чётко.',
+            "",
+            f"[ФАЙЛЫ В ПАПКЕ]: {files_preview}",
+            f"[ПАМЯТЬ]: {ctx_raw}",
+        ]
+
+        web_kw = ("сайт", "лендинг", "верстк", "вёрстк", "дизайн", "html", "css", "веб", "страниц", "ui", "landing", "website", "site", "интерфейс")
+        if any(k in user_message.lower() for k in web_kw):
+            lines.append(
+                "\n[СТИЛЬ САЙТОВ]: Делай чистый современный коммерческий дизайн без AI-шаблона: "
+                "ровная сетка, 1 главная цветовая система (без фиолетово-неоновых градиентов и эмодзи), "
+                "полноэкранный Hero с заголовком и кнопкой, адаптивность под мобильные, валидный HTML+CSS+JS в одном файле."
+            )
+
+        for sk in self.skills.resolve_mentions(user_message):
+            lines.append(f"\n[SKILL ${sk.name}]: {sk.content[:1500]}")
+
+        mentioned_mcp = self.mcp.resolve_mentions(user_message)
+        mcp_servers = mentioned_mcp if mentioned_mcp else list(self.mcp.servers.values())
+        if mcp_servers:
+            m_lines = ["\n[MCP ИНСТРУМЕНТЫ]:"]
+            for srv in mcp_servers:
+                tnames = ", ".join(t.get("name", "?") for t in srv.tools[:15])
+                m_lines.append(f"- ${srv.name}: {tnames}")
+            lines.append("\n".join(m_lines))
+
+        if extra_system:
+            lines.append("\n" + extra_system)
+        return "\n".join(lines)
+
     def _build_system_prompt(
         self,
         cfg: CLIConfig,
@@ -50,6 +125,9 @@ class AgentOrchestrator:
         extra_system: Optional[str] = None,
     ) -> str:
         active_label = self.engine.get_display_name(cfg) if hasattr(self.engine, "get_display_name") else MODEL_DISPLAY_NAME
+        is_local = self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False
+        if is_local:
+            return self._build_local_system_prompt(cfg, nonce, user_message, plan_mode, active_label, extra_system=extra_system)
         identity = (
             IDENTITY_PATH.read_text(encoding="utf-8")
             .replace("[CURRENT_NONCE]", nonce)
@@ -151,10 +229,16 @@ class AgentOrchestrator:
             )
 
         nonce = generate_nonce()
+        is_local = self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False
         system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode, extra_system=extra_system)
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         if prior_history:
-            messages.extend(prior_history)
+            if is_local:
+                for h in prior_history[-4:]:
+                    c = str(h.get("content") or "")
+                    messages.append({"role": h.get("role", "user"), "content": c[:500]})
+            else:
+                messages.extend(prior_history)
         messages.append({"role": "user", "content": clean})
 
         final_comment: Optional[str] = None
@@ -164,9 +248,11 @@ class AgentOrchestrator:
         failed: List[str] = []
         error_counts: Dict[str, int] = {}
         final_answer: Optional[str] = None
-        max_iters = max(50, min(80, int(cfg.max_iterations)))
+        max_iters = 12 if is_local else max(50, min(80, int(cfg.max_iterations)))
+        max_consec_err = 3 if is_local else 8
         consecutive_error_turns = 0
         recovery_nudges = 0
+        guard_nudges = 0
 
         for iteration in range(1, max_iters + 1):
             parser = StreamingProtocolParser(nonce=nonce)
@@ -256,8 +342,12 @@ class AgentOrchestrator:
                 consecutive_error_turns += 1
 
             # Never stop just because a tool returned an error during refactoring/execution:
-            # force the model itself to diagnose and fix the error unless it hits 8 consecutive pure-error turns.
-            if had_error and iteration < max_iters and consecutive_error_turns < 8:
+            # force the model itself to diagnose and fix the error unless it hits max_consec_err pure-error turns.
+            # In local 2B mode, if this turn already succeeded in creating/editing files (had_success), don't loop on a duplicate create_file.
+            should_force_recovery = had_error and iteration < max_iters and consecutive_error_turns < max_consec_err
+            if is_local and had_success and all_modified and saw_final and not continue_editing:
+                should_force_recovery = False
+            if should_force_recovery:
                 continue_editing = True
                 final_answer = None
                 tool_results.append(
@@ -305,7 +395,8 @@ class AgentOrchestrator:
                     or bool(re.search(r"```(?:html|css|js|javascript|ts|python|py)\b", full_text, flags=re.IGNORECASE))
                 )
             )
-            if dumped_code_in_chat and iteration < max_iters:
+            if dumped_code_in_chat and iteration < max_iters and guard_nudges < 2:
+                guard_nudges += 1
                 messages.append(
                     {
                         "role": "user",
@@ -323,6 +414,7 @@ class AgentOrchestrator:
 
             # Guard 2: If the model emitted a synthetic prose-only reply promising to inspect/edit
             # (e.g. "Я изучаю текущий код файла index.html...") WITHOUT calling any tool, force it to execute!
+            # Cap nudges at 2 so small local models NEVER get stuck spinning in <plan> loops.
             promised_action_without_tool = (
                 saw_synthetic_only
                 and not tool_results
@@ -332,13 +424,19 @@ class AgentOrchestrator:
                     for kw in ("изучаю", "прочитаю", "исправлю", "внесу правки", "создам файл", "открою", "проверю")
                 )
             )
-            if (promised_action_without_tool or (not saw_final and not tool_results and not all_modified)) and iteration < max_iters:
+            if (
+                (promised_action_without_tool or (not saw_final and not tool_results and not all_modified))
+                and iteration < max_iters
+                and guard_nudges < 2
+            ):
+                guard_nudges += 1
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             f"[SYSTEM] Не пиши текстом, что ты собираешься сделать — немедленно вызови инструмент с маркером {nonce}! "
-                            f"Например:\n{nonce}\n{{\"type\": \"read_file\", \"file\": \"index.html\"}}\n{nonce}\n{{\"type\": \"final\", \"continue_editing\": true, \"answer\": null, \"modified_files\": []}}"
+                            f"Если нужно создать файл: {nonce}\n{{\"type\": \"create_file\", \"file\": \"index.html\", \"explanation\": \"Создал файл\"}}\n<<<CONTENT>>>\n...\n<<<END>>>\n"
+                            f"Если это просто разговорный вопрос — сразу ответь: {nonce}\n{{\"type\": \"final\", \"continue_editing\": false, \"answer\": \"твой ответ\", \"modified_files\": []}}"
                         ),
                     }
                 )

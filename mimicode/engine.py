@@ -39,8 +39,11 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
     """
     Checks for an existing local Mimiai desktop/cloud runtime config on this machine
     (never bundled or committed) so CLI matches GUI intelligence 1-to-1 when configured.
+    Set MIMICODE_FORCE_LOCAL=1 to force local 2B mode for testing.
     Returns (base_url, api_key, model_id) or None to use local runtime.
     """
+    if os.environ.get("MIMICODE_FORCE_LOCAL", "").strip().lower() in ("1", "true", "yes"):
+        return None
     env_url = os.environ.get("MIMICODE_API_URL", "").strip()
     env_key = os.environ.get("MIMICODE_API_KEY", "").strip()
     env_model = os.environ.get("MIMICODE_API_MODEL", "").strip()
@@ -85,6 +88,10 @@ class GraphiteEngine:
     def __init__(self) -> None:
         self._resolved_tag: Optional[str] = None
         self.is_authentic: bool = True
+
+    @staticmethod
+    def is_local_mode() -> bool:
+        return _resolve_cloud_runtime() is None
 
     def get_display_name(self, cfg: CLIConfig) -> str:
         if _resolve_cloud_runtime():
@@ -260,14 +267,18 @@ class GraphiteEngine:
         base_url = cfg.runtime_url.rstrip("/")
         opts: Dict[str, Any] = {
             "temperature": float(cfg.temperature),
-            "num_ctx": 16384,
-            "num_predict": 4096,
+            "num_ctx": 8192,
+            "num_predict": 2048,
+            "repeat_penalty": 1.18,
+            "repeat_last_n": 128,
+            "top_p": 0.9,
         }
         opts.update(self.build_compute_options(cfg))
         payload = {
             "model": tag,
             "stream": True,
             "think": False,
+            "keep_alive": "15m",
             "options": opts,
             "messages": messages,
         }
@@ -278,7 +289,7 @@ class GraphiteEngine:
         out_toks = 0
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
                 async with client.stream("POST", f"{base_url}/api/chat", json=payload) as resp:
                     if resp.status_code >= 400:
                         body = await resp.aread()
@@ -288,6 +299,8 @@ class GraphiteEngine:
                         )
                         return
 
+                    loop_detected = False
+                    thinking_chars = 0
                     async for raw_line in resp.aiter_lines():
                         line = raw_line.strip()
                         if not line:
@@ -297,10 +310,28 @@ class GraphiteEngine:
                         except json.JSONDecodeError:
                             continue
 
-                        delta = (data.get("message") or {}).get("content") or ""
+                        msg = data.get("message") or {}
+                        think_delta = msg.get("thinking") or ""
+                        if think_delta:
+                            thinking_chars += len(think_delta)
+                            if thinking_chars > 1500 and not out_acc:
+                                break
+
+                        delta = msg.get("content") or ""
                         if delta:
                             out_acc += delta
                             yield StreamChunk(delta=delta)
+                            # Real-time anti-loop watchdog: if the 2B model starts repeating the same
+                            # 30+ char chunk 4 times in a row, abort cleanly instead of spinning for 180s!
+                            if len(out_acc) >= 240 and len(out_acc) % 40 < len(delta):
+                                tail = out_acc[-240:]
+                                for span in (24, 36, 48, 60):
+                                    unit = tail[-span:]
+                                    if unit.strip() and tail.count(unit) >= 4:
+                                        loop_detected = True
+                                        break
+                            if loop_detected:
+                                break
 
                         if data.get("done"):
                             in_toks = int(data.get("prompt_eval_count") or estimate_tokens("x" * prompt_chars))
