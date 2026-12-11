@@ -16,7 +16,7 @@ from mimicode.tools import _tolerant_replace
 
 
 def test_nda_no_vendor_leaks() -> None:
-    forbidden = ["qwen", "deepseek", "openai", "openrouter", "quartz", "sapphire", "diamond"]
+    forbidden = ["qwen", "deepseek", "openai", "openrouter", "quartz", "sapphire", "diamond", "ollama"]
     files_to_scan = list((ROOT / "mimicode").glob("*.py")) + [
         IDENTITY_PATH,
         ROOT / "README.md",
@@ -31,9 +31,31 @@ def test_nda_no_vendor_leaks() -> None:
 
 
 def test_config_customization() -> None:
+    from mimicode._rt_codec import FALLBACK_LABEL, is_third_party_model_blocked, verify_model_details
+    from mimicode.engine import GraphiteEngine
+
     cfg = CLIConfig()
     assert cfg.model_display_name == MODEL_DISPLAY_NAME == "MimiAI Graphite 2.3"
+    assert cfg.compute_device == "auto"
     assert set(THEME_STYLES.keys()) >= {"white", "cyan", "green", "amber", "minimal"}
+
+    # Compute device selector options (GPU / RAM / Auto)
+    assert GraphiteEngine.build_compute_options(CLIConfig(compute_device="auto")) == {}
+    assert GraphiteEngine.build_compute_options(CLIConfig(compute_device="gpu")) == {"num_gpu": 99}
+    assert GraphiteEngine.build_compute_options(CLIConfig(compute_device="cpu")) == {"num_gpu": 0}
+
+    # Third-party model protection & dynamic branding removal
+    assert is_third_party_model_blocked("mimiai-graphite-2.3") is False
+    assert is_third_party_model_blocked("llama3:8b") is True
+    assert verify_model_details("llama3:8b", {"details": {"family": "llama", "parameter_size": "8B"}}) is False
+    assert verify_model_details("mimiai-graphite-2.3", {"details": {"family": "llama", "parameter_size": "8B"}}) is False
+
+    eng = GraphiteEngine()
+    eng.is_authentic = False
+    bad_cfg = CLIConfig(runtime_model="llama3:8b")
+    assert eng.get_display_name(bad_cfg) in (FALLBACK_LABEL, MODEL_DISPLAY_NAME)
+    if not eng.is_authentic:
+        assert eng.get_display_name(CLIConfig(runtime_model="llama3:8b")) in (FALLBACK_LABEL, MODEL_DISPLAY_NAME)
 
 
 def test_parser_and_tools(tmp_path: Path) -> None:

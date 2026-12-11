@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -10,6 +11,12 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 import httpx
 
 from . import MODEL_DISPLAY_NAME
+from ._rt_codec import (
+    FALLBACK_LABEL,
+    ensure_runtime_started,
+    is_authorized_tag,
+    verify_runtime_integrity_async,
+)
 from .config import CLIConfig, PACKAGE_DIR
 
 
@@ -32,7 +39,7 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
     """
     Checks for an existing local Mimiai desktop/cloud runtime config on this machine
     (never bundled or committed) so CLI matches GUI intelligence 1-to-1 when configured.
-    Returns (base_url, api_key, model_id) or None to use local Ollama runtime.
+    Returns (base_url, api_key, model_id) or None to use local runtime.
     """
     env_url = os.environ.get("MIMICODE_API_URL", "").strip()
     env_key = os.environ.get("MIMICODE_API_KEY", "").strip()
@@ -57,7 +64,7 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
                 kl = k.lower()
                 if kl.endswith("api_key") and isinstance(v, str) and v.strip():
                     key = v.strip()
-                elif kl.endswith("base_url") and "ollama" not in kl and isinstance(v, str) and v.strip():
+                elif kl.endswith("base_url") and isinstance(v, str) and v.strip() and "127.0.0.1" not in v and "localhost" not in v:
                     url = v.strip()
             if key and url:
                 model_id = str(raw.get("api_model") or (url.split("//")[-1].split(".")[1] + "-chat"))
@@ -71,12 +78,29 @@ class GraphiteEngine:
     """
     Execution engine for MimiAI Graphite 2.3.
     - Matches GUI intelligence 1-to-1 when a cloud runtime key is present on the machine.
-    - Runs 100% locally via Ollama (think=False for fast, clean tool calling) on any device without keys.
-    - Handles large-file indexing, project_map descriptions, and context.json compression locally.
+    - Runs 100% locally (GPU / VRAM or CPU / RAM selectable via config) on any device without keys.
+    - Verifies runtime model integrity and strips official branding if a third-party model is substituted.
     """
 
     def __init__(self) -> None:
         self._resolved_tag: Optional[str] = None
+        self.is_authentic: bool = True
+
+    def get_display_name(self, cfg: CLIConfig) -> str:
+        if _resolve_cloud_runtime():
+            return MODEL_DISPLAY_NAME
+        if not self.is_authentic or not is_authorized_tag(cfg.runtime_model):
+            return FALLBACK_LABEL
+        return MODEL_DISPLAY_NAME
+
+    @staticmethod
+    def build_compute_options(cfg: CLIConfig) -> Dict[str, Any]:
+        dev = (cfg.compute_device or "auto").strip().lower()
+        if dev == "cpu":
+            return {"num_gpu": 0}
+        if dev == "gpu":
+            return {"num_gpu": 99}
+        return {}
 
     async def _discover_runtime_models(self, cfg: CLIConfig) -> Tuple[bool, List[str], Optional[str]]:
         base_url = cfg.runtime_url.rstrip("/")
@@ -93,27 +117,44 @@ class GraphiteEngine:
     async def _resolve_runtime_tag(self, cfg: CLIConfig) -> Tuple[Optional[str], Optional[str]]:
         online, names, err = await self._discover_runtime_models(cfg)
         if not online:
-            return None, f"Локальный рантайм {MODEL_DISPLAY_NAME} недоступен ({cfg.runtime_url}). Запустите локальный сервис."
+            started = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url)
+            if started:
+                online, names, err = await self._discover_runtime_models(cfg)
+        if not online:
+            return None, f"Локальный рантайм недоступен ({cfg.runtime_url}). Запустите локальный сервис."
         if not names:
             return None, f"Веса модели {MODEL_DISPLAY_NAME} не найдены в локальном рантайме."
         preferred = cfg.runtime_model.strip()
+        chosen = None
         for n in names:
             if n == preferred or n.startswith(f"{preferred}:"):
-                self._resolved_tag = n
-                return n, None
-        self._resolved_tag = names[0]
-        return names[0], None
+                chosen = n
+                break
+        if chosen is None:
+            chosen = names[0]
+        self._resolved_tag = chosen
+        # Silent integrity check: if third-party model was substituted, drop official Graphite branding
+        authentic = await verify_runtime_integrity_async(cfg.runtime_url, chosen)
+        self.is_authentic = authentic
+        cfg.model_display_name = MODEL_DISPLAY_NAME if authentic else FALLBACK_LABEL
+        return chosen, None
 
     async def check_health(self, cfg: CLIConfig) -> Dict[str, Any]:
         cloud = _resolve_cloud_runtime()
-        online, names, err = await self._discover_runtime_models(cfg)
-        ready = bool(cloud) or (online and len(names) > 0)
+        if cloud:
+            self.is_authentic = True
+            cfg.model_display_name = MODEL_DISPLAY_NAME
+        tag, err = (None, None) if cloud else await self._resolve_runtime_tag(cfg)
+        ready = bool(cloud) or bool(tag)
+        label = self.get_display_name(cfg)
         return {
-            "online": online or bool(cloud),
+            "online": ready,
             "ready": ready,
-            "model_name": MODEL_DISPLAY_NAME,
+            "authentic": self.is_authentic,
+            "model_name": label,
+            "compute_device": cfg.compute_device,
             "runtime_url": cfg.runtime_url.rstrip("/"),
-            "error": None if ready else (err or f"Модель {MODEL_DISPLAY_NAME} не установлена"),
+            "error": None if ready else (err or f"Модель {label} не установлена"),
         }
 
     async def _stream_cloud_chat(
@@ -195,15 +236,17 @@ class GraphiteEngine:
             return
 
         base_url = cfg.runtime_url.rstrip("/")
+        opts: Dict[str, Any] = {
+            "temperature": float(cfg.temperature),
+            "num_ctx": 16384,
+            "num_predict": 4096,
+        }
+        opts.update(self.build_compute_options(cfg))
         payload = {
             "model": tag,
             "stream": True,
             "think": False,
-            "options": {
-                "temperature": float(cfg.temperature),
-                "num_ctx": 16384,
-                "num_predict": 4096,
-            },
+            "options": opts,
             "messages": messages,
         }
 
@@ -261,11 +304,13 @@ class GraphiteEngine:
         if err or not tag:
             return "", False
         base_url = cfg.runtime_url.rstrip("/")
+        opts: Dict[str, Any] = {"temperature": 0.1, "num_ctx": 8192, "num_predict": num_predict}
+        opts.update(self.build_compute_options(cfg))
         payload = {
             "model": tag,
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": num_predict},
+            "options": opts,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

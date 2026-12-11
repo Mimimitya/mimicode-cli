@@ -49,11 +49,14 @@ class AgentOrchestrator:
         plan_mode: bool,
         extra_system: Optional[str] = None,
     ) -> str:
+        active_label = self.engine.get_display_name(cfg) if hasattr(self.engine, "get_display_name") else MODEL_DISPLAY_NAME
         identity = (
             IDENTITY_PATH.read_text(encoding="utf-8")
             .replace("[CURRENT_NONCE]", nonce)
             .replace("[PERMISSION_MODE]", cfg.permission_mode)
         )
+        if active_label != MODEL_DISPLAY_NAME:
+            identity = identity.replace(MODEL_DISPLAY_NAME, active_label)
         preflight_block = format_preflight_block(collect_preflight_snapshot(cfg.workspace_path))
         context_block = f"[GLOBAL MEMORY: context.json]\n```json\n{self.context_store.get_serialized()}\n```"
 
@@ -362,9 +365,10 @@ class AgentOrchestrator:
             else:
                 answer = "Работа завершена без изменений в файлах."
 
+        active_label = self.engine.get_display_name(cfg) if hasattr(self.engine, "get_display_name") else MODEL_DISPLAY_NAME
         yield {
             "event": "final",
-            "model": MODEL_DISPLAY_NAME,
+            "model": active_label,
             "answer": answer,
             "modified_files": all_modified,
             "elapsed_sec": round(time.perf_counter() - t_start, 2),

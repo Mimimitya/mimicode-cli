@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal
 
 from . import MODEL_DISPLAY_NAME
+from ._rt_codec import AUTHORIZED_TAG, FALLBACK_LABEL, is_authorized_tag
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATE_DIR = Path.home() / ".mimicode"
@@ -58,7 +59,8 @@ THEME_STYLES: Dict[str, Dict[str, str]] = {
 class CLIConfig:
     model_display_name: str = MODEL_DISPLAY_NAME
     runtime_url: str = "http://127.0.0.1:11434"
-    runtime_model: str = "mimiai-graphite-2.3"
+    runtime_model: str = AUTHORIZED_TAG
+    compute_device: Literal["auto", "gpu", "cpu"] = "auto"
     permission_mode: Literal["FULL_PERMISSION", "ASK_MODE"] = "FULL_PERMISSION"
     theme: Literal["white", "cyan", "green", "amber", "minimal"] = "white"
     prompt_symbol: str = "mimi > "
@@ -94,7 +96,9 @@ def load_config() -> CLIConfig:
     env_model = os.environ.get("MIMICODE_RUNTIME_MODEL", "").strip()
     if env_model:
         cfg.runtime_model = env_model
-    cfg.model_display_name = MODEL_DISPLAY_NAME
+    if cfg.compute_device not in ("auto", "gpu", "cpu"):
+        cfg.compute_device = "auto"
+    cfg.model_display_name = MODEL_DISPLAY_NAME if is_authorized_tag(cfg.runtime_model) else FALLBACK_LABEL
     return cfg
 
 

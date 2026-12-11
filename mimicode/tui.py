@@ -1119,7 +1119,7 @@ class SettingsModal(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="set-box"):
-            yield Static(f"Настройки MimiCode CLI ({MODEL_DISPLAY_NAME})", id="set-title")
+            yield Static(f"Настройки MimiCode CLI ({self.cfg.model_display_name})", id="set-title")
             with Horizontal(classes="set-row"):
                 yield Static("Цветовая тема", classes="set-label")
                 yield Select(
@@ -1127,6 +1127,19 @@ class SettingsModal(ModalScreen[bool]):
                     value=self.cfg.theme,
                     allow_blank=False,
                     id="set-theme",
+                    classes="set-ctrl",
+                )
+            with Horizontal(classes="set-row"):
+                yield Static("Устройство вычислений", classes="set-label")
+                yield Select(
+                    [
+                        ("Авто (GPU / RAM)", "auto"),
+                        ("Видеокарта (GPU / VRAM)", "gpu"),
+                        ("Оперативная память (CPU / RAM)", "cpu"),
+                    ],
+                    value=self.cfg.compute_device,
+                    allow_blank=False,
+                    id="set-compute",
                     classes="set-ctrl",
                 )
             with Horizontal(classes="set-row"):
@@ -1167,6 +1180,7 @@ class SettingsModal(ModalScreen[bool]):
     @on(Button.Pressed, "#set-save")
     def _save(self) -> None:
         self.cfg.theme = str(self.query_one("#set-theme", Select).value)  # type: ignore[assignment]
+        self.cfg.compute_device = str(self.query_one("#set-compute", Select).value)  # type: ignore[assignment]
         self.cfg.permission_mode = str(self.query_one("#set-mode", Select).value)  # type: ignore[assignment]
         self.cfg.show_plan = self.query_one("#set-plan", Switch).value
         self.cfg.show_tool_logs = self.query_one("#set-tools", Switch).value
@@ -1384,7 +1398,10 @@ class MimiTUIApp(App):
 
     def _meta_text(self) -> str:
         mode = "Авто" if self.cfg.permission_mode == "FULL_PERMISSION" else "Подтверждать"
-        return f"{MODEL_DISPLAY_NAME}  ·  Папка: {self.cfg.workspace_path}  ·  Файлы: {mode}"
+        dev_map = {"auto": "Авто", "gpu": "GPU", "cpu": "RAM"}
+        dev = dev_map.get(self.cfg.compute_device, "Авто")
+        label = self.engine.get_display_name(self.cfg)
+        return f"{label} ({dev})  ·  Папка: {self.cfg.workspace_path}  ·  Файлы: {mode}"
 
     def _apply_theme_colors(self) -> None:
         accent = THEME_ACCENT_HEX.get(self.cfg.theme, "#FFFFFF")
@@ -1403,6 +1420,15 @@ class MimiTUIApp(App):
             self.query_one("#prompt-input", ChatTextArea).focus()
         if self.cfg.auto_update:
             self._check_auto_update_bg()
+        self._verify_runtime_bg()
+
+    @work(exclusive=False)
+    async def _verify_runtime_bg(self) -> None:
+        try:
+            await self.engine.check_health(self.cfg)
+            self.query_one("#top-meta", Static).update(self._meta_text())
+        except Exception:
+            pass
 
     @work(exclusive=False)
     async def _check_auto_update_bg(self) -> None:
