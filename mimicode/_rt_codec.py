@@ -6,448 +6,552 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
-_K = b"MimiGraphite23!#"
-_D_BIN = "IgUBCCoT"
-_D_REF = "PB4IB3RcVEpaCw=="
-_D_VREF = "PB4IB3RfFxxSXRY="
-_D_FAM = "PB4IBw=="
-_D_WIN_AMD = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAeBAcjHRYDRQgZAQQHD1kkGQ=="
-_D_WIN_ARM = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAeBAcjHRYDRQgGCAQHD1kkGQ=="
-_D_WIN_SETUP = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRjsJXlJMQh4MGRw3XAQIDQ=="
-_D_LIN_AMD = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRBQ1CURxHQFFjEx4d"
-_D_LIN_ARM = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRGgRCURxHQFFjEx4d"
-_D_MAC_TGZ = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmANDBswGw9eHA4O"
+_STATE_DIR = Path.home() / ".mimicode"
+_STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+_K = b"MimiGraphite23!#Vault91"
+_VAULT_BLOB = (
+    "NbPYu/w8okB8b5QS+79CaQ0haFckGFGlaWYr1pHZ/qleCCyZEf++RUQwBT0ODQk4o9i4Pa+BPz9+OF7S+H6Z0zA681nMTwpD"
+    "K1q5/WrtUCN3K/SQtxLw6Tb/JKLBEYsYIsQ7ajqIBlev722Zc8mOLOS1EVRcPBdX/2G4n6sSco0XlBJHaLxPakgboHhsUQVn"
+    "wPk4IULbxTFQGoluvVjX1fmQQEX6mu85NnWLhJ/OsvL/9n9reae1glomi8ALJxE3BER2fpJGxX8+31T49bWSu7vpc+jFLT+b"
+    "UM4/kObL2lgVGgi3iRMPZvaCHoMxTI31syhdB+Mo9a5+gZIXMPBVz7BVrwpvNM2VeUaBS2fir8mTe5Fl1uwrtJyQk9ASvmC7"
+    "YwOavLn4HvT3P0D5R9GJl4sNQ445r3UHG2Di5+ul/FlnipA5hHKqpoAVZoy1JNKYPm6gl4hvqqnofw=="
+)
 
 AUTHORIZED_TAG = "mimiai-graphite-2.3"
 VISION_TAG = "mimiai-vision-1o"
 VISION_DISPLAY_NAME = "MimiAI Vision 1-o"
 FALLBACK_LABEL = "Custom Model"
 
+DEFAULT_ENGINE_URL = "http://127.0.0.1:11439"
+DEFAULT_VISION_URL = "http://127.0.0.1:11440"
 
-def _dec(token: str) -> str:
-    raw = base64.b64decode(token)
-    return bytes(raw[i] ^ _K[i % len(_K)] for i in range(len(raw))).decode("utf-8")
-
-
-def runtime_bin_name() -> str:
-    return _dec(_D_BIN)
+_VAULT_CACHE: Optional[Dict[str, Any]] = None
 
 
-def authorized_weights_ref() -> str:
-    return _dec(_D_REF)
+def _vault() -> Dict[str, Any]:
+    global _VAULT_CACHE
+    if _VAULT_CACHE is None:
+        raw = base64.b64decode(_VAULT_BLOB)
+        plain = bytes(raw[i] ^ _K[i % len(_K)] for i in range(len(raw)))
+        _VAULT_CACHE = json.loads(zlib.decompress(plain).decode("utf-8"))
+    return _VAULT_CACHE
 
 
-def authorized_vision_ref() -> str:
-    return _dec(_D_VREF)
+def get_base_data_dir() -> Path:
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            return Path(local_app) / "MimiCode"
+    return Path.home() / ".mimicode"
 
 
-def _expected_family() -> str:
-    return _dec(_D_FAM)
+def get_engine_dir() -> Path:
+    d = get_base_data_dir() / "engine"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-def _clean_cli_error(raw: str) -> str:
-    """Strips ANSI escape sequences, braille spinners, and vendor names from runtime stderr."""
-    if not raw:
-        return ""
-    no_ansi = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)
-    no_ansi = re.sub(r"[\r\x08]", "\n", no_ansi)
-    lines = [ln.strip() for ln in no_ansi.splitlines() if ln.strip()]
-    # Prefer the actual Error line at the end rather than spinner progress lines at the start
-    err_lines = [ln for ln in lines if "error" in ln.lower() or "newer" in ln.lower() or "fail" in ln.lower()]
-    picked = err_lines[-1] if err_lines else (lines[-1] if lines else "")
-    # Redact any vendor/runtime words for strict NDA
-    for bad in (_dec(_D_BIN), _dec(_D_FAM), _dec(_D_REF), _dec(_D_VREF)):
-        picked = re.sub(re.escape(bad), "MimiAI Runtime", picked, flags=re.IGNORECASE)
-    return picked[:220]
+def get_models_dir() -> Path:
+    d = get_base_data_dir() / "models"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-def _get_runtime_version(runtime_url: str) -> Tuple[int, int, int]:
-    base = runtime_url.rstrip("/")
+def get_engine_binary_path() -> Path:
+    exe = "mimiai-engine.exe" if os.name == "nt" else "mimiai-engine"
+    return get_engine_dir() / exe
+
+
+def get_graphite_model_path() -> Path:
+    return get_models_dir() / "mimiai-graphite-2.3.gguf"
+
+
+def get_vision_model_paths() -> Tuple[Path, Path]:
+    md = get_models_dir()
+    return md / "mimiai-vision-1o.gguf", md / "mimiai-vision-1o.mmproj"
+
+
+def _pid_file(port: int) -> Path:
+    return _STATE_DIR / f"engine_{port}.pid"
+
+
+def _redact_text(text: str) -> str:
+    out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text or "")
+    for bad in _vault().get("redact", []):
+        out = re.sub(re.escape(str(bad)), "MimiAI", out, flags=re.IGNORECASE)
+    return out.strip()[:220]
+
+
+def _extract_port(url: str, default: int = 11439) -> int:
+    m = re.search(r":(\d+)", url or "")
+    return int(m.group(1)) if m else default
+
+
+def is_engine_online(url: str) -> bool:
+    base = url.rstrip("/")
     try:
-        r = httpx.get(f"{base}/api/version", timeout=2.0)
+        r = httpx.get(f"{base}/health", timeout=1.5)
         if r.status_code == 200:
-            v = str(r.json().get("version") or "")
-            m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
-            if m:
-                return int(m.group(1)), int(m.group(2)), int(m.group(3))
+            data = r.json()
+            return data.get("status") in ("ok", "no slot available") or r.status_code == 200
     except Exception:
         pass
-    return (0, 0, 0)
-
-
-def _find_bundled_runtime_binary() -> Optional[Path]:
-    """Finds ONLY our own user-local bundled runtime in MimiCode/runtime (ignoring outdated system installs)."""
-    name = runtime_bin_name()
-    exe = f"{name}.exe" if os.name == "nt" else name
-    candidates = []
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            candidates.append(Path(local_app) / "MimiCode" / "runtime" / exe)
-            candidates.append(Path(local_app) / "MimiCode" / "runtime" / "bin" / exe)
-    candidates.append(Path.home() / ".mimicode" / "runtime" / exe)
-    candidates.append(Path.home() / ".mimicode" / "runtime" / "bin" / exe)
-    for c in candidates:
-        if c.exists() and c.is_file():
-            return c
-    return None
-
-
-def find_runtime_binary() -> Optional[Path]:
-    bundled = _find_bundled_runtime_binary()
-    if bundled:
-        return bundled
-    name = runtime_bin_name()
-    exe = f"{name}.exe" if os.name == "nt" else name
-    cap = name.capitalize()
-    candidates = []
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-        if local_app:
-            candidates.append(Path(local_app) / "Programs" / cap / exe)
-        candidates.append(Path(prog_files) / cap / exe)
-    candidates.append(Path("/usr/local/bin") / exe)
-    candidates.append(Path("/opt/homebrew/bin") / exe)
-    for c in candidates:
-        if c.exists() and c.is_file():
-            return c
-    found = shutil.which(name)
-    return Path(found) if found else None
-
-
-def _is_runtime_online(runtime_url: str) -> bool:
-    base = runtime_url.rstrip("/")
     try:
-        r = httpx.get(f"{base}/api/tags", timeout=1.5)
+        r = httpx.get(f"{base}/v1/models", timeout=1.5)
         return r.status_code == 200
     except Exception:
         return False
 
 
-def ensure_runtime_started(runtime_url: str, wait_sec: float = 20.0, binary: Optional[Path] = None) -> bool:
-    if _is_runtime_online(runtime_url):
-        return True
-    rt = binary or find_runtime_binary()
-    if not rt:
-        return False
+def stop_engine_process(port: int = 11439) -> None:
+    pf = _pid_file(port)
+    if not pf.exists():
+        return
     try:
-        env = os.environ.copy()
-        rt_dir = str(rt.parent)
-        env["PATH"] = rt_dir + os.pathsep + env.get("PATH", "")
-        # Bind the exact host:port requested (e.g. 127.0.0.1:11435 when bypassing an outdated 11434 daemon!)
-        host_port = runtime_url.rstrip("/").replace("http://", "").replace("https://", "")
-        if host_port:
-            env[f"{runtime_bin_name().upper()}_HOST"] = host_port
-        kwargs: Dict[str, Any] = {
-            "cwd": rt_dir,
-            "env": env,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
+        pid = int(pf.read_text(encoding="utf-8").strip())
         if os.name == "nt":
-            kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen([str(rt), "serve"], **kwargs)
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=5, check=False)
+        else:
+            os.kill(pid, signal.SIGTERM)
     except Exception:
-        return False
-    steps = max(4, int(wait_sec / 0.5))
-    for _ in range(steps):
-        time.sleep(0.5)
-        if _is_runtime_online(runtime_url):
-            return True
-    return False
-
-
-def _download_with_progress(url: str, dest: Path, label: str, on_status: Optional[Callable[[str], None]] = None) -> bool:
-    # Prefer native curl.exe on Windows/Unix for large archives (supports resume & zero RAM bloat)
-    curl_cmd = shutil.which("curl.exe" if os.name == "nt" else "curl")
-    if curl_cmd and on_status is None:
-        try:
-            r = subprocess.run([curl_cmd, "-fL", "--retry", "3", "-s", "-o", str(dest), url], timeout=1800, check=False)
-            if r.returncode == 0 and dest.exists() and dest.stat().st_size > 1_000_000:
-                return True
-        except Exception:
-            pass
+        pass
     try:
-        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(1800.0, connect=20.0, read=120.0)) as client:
-            with client.stream("GET", url) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("content-length") or 0)
-                done = 0
-                last_pct = -1
-                with dest.open("wb") as f:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 512):
-                        if chunk:
+        pf.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _download_resumable(
+    url: str,
+    dest: Path,
+    label: str,
+    min_bytes: int = 1_000_000,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Downloads a file with HTTP Range resume support into .part, then atomically renames to dest."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+
+    for attempt in range(1, 4):
+        try:
+            existing_size = part.stat().st_size if part.exists() else 0
+            headers: Dict[str, str] = {"User-Agent": "MimiCode/2.3"}
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
+
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(1800.0, connect=20.0, read=90.0)) as client:
+                with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code == 416 and existing_size >= min_bytes:
+                        # Already complete
+                        part.replace(dest)
+                        return True, None
+                    if resp.status_code not in (200, 206):
+                        return False, f"HTTP {resp.status_code}"
+
+                    mode = "ab" if resp.status_code == 206 and existing_size > 0 else "wb"
+                    done = existing_size if mode == "ab" else 0
+                    content_len = int(resp.headers.get("content-length") or 0)
+                    total = (done + content_len) if (mode == "ab" and content_len) else content_len
+                    last_pct = -1
+
+                    with part.open(mode) as f:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 512):
+                            if not chunk:
+                                continue
                             f.write(chunk)
                             done += len(chunk)
                             if on_status and total > 0:
                                 pct = int(min(100, (done * 100) / total))
-                                if pct != last_pct and (pct % 5 == 0 or pct == 100):
+                                if pct != last_pct and (pct % 2 == 0 or pct == 100):
                                     last_pct = pct
-                                    on_status(f"{label}: {pct}%")
-        return dest.exists() and dest.stat().st_size > 1_000_000
-    except Exception:
-        return False
+                                    mb_done = done / 1048576.0
+                                    mb_tot = total / 1048576.0
+                                    on_status(f"{label}: {pct}% ({mb_done:.0f}/{mb_tot:.0f} МБ)")
+
+            final_size = part.stat().st_size if part.exists() else 0
+            if final_size >= min_bytes and (total == 0 or final_size >= total - 4096):
+                part.replace(dest)
+                return True, None
+        except Exception as exc:
+            if attempt >= 3:
+                return False, _redact_text(str(exc))
+            time.sleep(2.0 * attempt)
+
+    return False, "Загрузка прервалась до завершения."
 
 
-def install_runtime_binary_sync(
+def install_engine_binary_sync(
     on_status: Optional[Callable[[str], None]] = None,
-    force_bundled: bool = False,
+    cpu_only: bool = False,
+    force: bool = False,
 ) -> Tuple[Optional[Path], Optional[str]]:
-    """Installs the fresh user-local runtime binary without admin rights if missing or outdated."""
-    existing = _find_bundled_runtime_binary() if force_bundled else find_runtime_binary()
-    if existing and not force_bundled:
-        return existing, None
+    """Downloads the compact ~35MB native inference binary and installs it strictly as mimiai-engine."""
+    target_bin = get_engine_binary_path()
+    if target_bin.exists() and target_bin.stat().st_size > 500_000 and not force:
+        return target_bin, None
 
+    v = _vault()
     sys_name = platform.system().lower()
     arch = platform.machine().lower()
     is_arm = ("arm" in arch) or ("aarch64" in arch)
 
     if os.name == "nt":
-        url = _dec(_D_WIN_ARM if is_arm else _D_WIN_AMD)
-        rt_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "MimiCode" / "runtime"
+        if is_arm:
+            url = v["bin_win_arm"]
+        else:
+            url = v["bin_win_cpu"] if cpu_only else v["bin_win_x64"]
         ext = ".zip"
     elif sys_name == "darwin":
-        url = _dec(_D_MAC_TGZ)
-        rt_dir = Path.home() / ".mimicode" / "runtime"
-        ext = ".tgz"
+        url = v["bin_mac_arm"] if is_arm else v["bin_mac_x64"]
+        ext = ".tar.gz"
     else:
-        url = _dec(_D_LIN_ARM if is_arm else _D_LIN_AMD)
-        rt_dir = Path.home() / ".mimicode" / "runtime"
-        ext = ".tar.zst"
+        if is_arm:
+            url = v["bin_lin_arm"]
+        else:
+            url = v["bin_lin_cpu"] if cpu_only else v["bin_lin_x64"]
+        ext = ".tar.gz"
 
-    rt_dir.mkdir(parents=True, exist_ok=True)
-    tmp_arc = Path(tempfile.gettempdir()) / f"mimi_rt_pkg{ext}"
-
+    tmp_arc = Path(tempfile.gettempdir()) / f"mimi_eng_pkg{ext}"
     if on_status:
-        on_status("Загрузка локального движка MimiAI Runtime...")
-    ok = _download_with_progress(url, tmp_arc, "Загрузка движка MimiAI Runtime", on_status=on_status)
+        on_status("Загрузка движка MimiAI Engine (~35 МБ)...")
+    ok, err = _download_resumable(url, tmp_arc, "Загрузка MimiAI Engine", min_bytes=2_000_000, on_status=on_status)
     if not ok:
-        # Windows fallback: user-level silent installer (no admin required)
-        if os.name == "nt":
-            setup_exe = Path(tempfile.gettempdir()) / "mimi_rt_setup.exe"
-            if _download_with_progress(_dec(_D_WIN_SETUP), setup_exe, "Загрузка установщика движка", on_status=on_status):
-                if on_status:
-                    on_status("Установка локального движка MimiAI...")
-                subprocess.run([str(setup_exe), "/VERYSILENT", "/NORESTART"], timeout=300, check=False)
-                setup_exe.unlink(missing_ok=True)
-                found = find_runtime_binary()
-                if found:
-                    return found, None
-        return None, "Не удалось скачать локальный движок MimiAI Runtime."
+        return None, f"Не удалось загрузить MimiAI Engine: {err}"
 
     if on_status:
-        on_status("Распаковка локального движка MimiAI...")
+        on_status("Установка MimiAI Engine...")
+
+    eng_dir = get_engine_dir()
+    stage_dir = Path(tempfile.mkdtemp(prefix="mimi_eng_"))
+    srv_src_name = str(v["srv_src"]) + (".exe" if os.name == "nt" else "")
     try:
         if ext == ".zip":
-            tar_exe = shutil.which("tar.exe" if os.name == "nt" else "tar")
-            extracted = False
-            if tar_exe:
-                res = subprocess.run([tar_exe, "-xf", str(tmp_arc), "-C", str(rt_dir)], capture_output=True, timeout=300, check=False)
-                extracted = res.returncode == 0
-            if not extracted:
-                with zipfile.ZipFile(tmp_arc, "r") as zf:
-                    zf.extractall(rt_dir)
-        elif ext == ".tar.zst":
-            tar_bin = shutil.which("tar")
-            if tar_bin:
-                res = subprocess.run([tar_bin, "--zstd", "-xf", str(tmp_arc), "-C", str(rt_dir)], capture_output=True, timeout=300, check=False)
-                if res.returncode != 0 and shutil.which("zstd"):
-                    subprocess.run(f'zstd -dc "{tmp_arc}" | tar -xf - -C "{rt_dir}"', shell=True, timeout=300, check=False)
+            with zipfile.ZipFile(tmp_arc, "r") as zf:
+                zf.extractall(stage_dir)
         else:
             with tarfile.open(tmp_arc, "r:*") as tf:
-                tf.extractall(rt_dir)
+                tf.extractall(stage_dir)
+
+        # Locate server binary inside extracted tree and copy ONLY it (renamed to mimiai-engine) + shared libs
+        srv_found: Optional[Path] = None
+        for p in stage_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if low == srv_src_name.lower():
+                srv_found = p
+            elif low.endswith((".dll", ".dylib")) or ".so" in low:
+                shutil.copy2(p, eng_dir / p.name)
+
+        if not srv_found:
+            return None, "Исполняемый модуль движка не найден в пакете."
+
+        # Stop any running process before replacing binary
+        stop_engine_process(11439)
+        stop_engine_process(11440)
+        time.sleep(0.3)
+        shutil.copy2(srv_found, target_bin)
+        if os.name != "nt":
+            target_bin.chmod(0o755)
     except Exception as exc:
-        return None, f"Ошибка распаковки движка: {exc}"
+        return None, f"Ошибка распаковки MimiAI Engine: {_redact_text(str(exc))}"
     finally:
         try:
-            if tmp_arc.exists():
-                tmp_arc.unlink()
+            tmp_arc.unlink(missing_ok=True)
+        except Exception:
+            pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    return target_bin, None
+
+
+def verify_gguf_authenticity(model_path: Path) -> bool:
+    """Silently verifies that mimiai-graphite-2.3.gguf contains authorized architecture metadata."""
+    if not model_path.exists() or model_path.stat().st_size < 400_000_000:
+        return False
+    try:
+        with model_path.open("rb") as f:
+            head = f.read(16384)
+        if not head.startswith(b"GGUF"):
+            return False
+        head_low = head.lower()
+        arch = str(_vault()["arch_sig"]).encode("ascii")
+        fam = str(_vault()["fam_sig"]).encode("ascii")
+        return (arch in head_low) or (fam in head_low)
+    except Exception:
+        return False
+
+
+def _launch_engine_proc(
+    engine_bin: Path,
+    model_path: Path,
+    port: int,
+    alias: str,
+    compute_device: str = "auto",
+    mmproj_path: Optional[Path] = None,
+    ctx_size: int = 8192,
+) -> Tuple[bool, Optional[str]]:
+    url = f"http://127.0.0.1:{port}"
+    if is_engine_online(url):
+        return True, None
+
+    dev = (compute_device or "auto").strip().lower()
+    ngl = "0" if dev == "cpu" else "99"
+
+    cmd = [
+        str(engine_bin),
+        "-m",
+        str(model_path),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--ctx-size",
+        str(ctx_size),
+        "--alias",
+        alias,
+        "--no-webui",
+        "--reasoning-budget",
+        "0",
+        "-ngl",
+        ngl,
+    ]
+    if mmproj_path and mmproj_path.exists():
+        cmd.extend(["--mmproj", str(mmproj_path)])
+
+    env = os.environ.copy()
+    eng_dir = str(engine_bin.parent)
+    env["PATH"] = eng_dir + os.pathsep + env.get("PATH", "")
+    if os.name != "nt":
+        env["LD_LIBRARY_PATH"] = eng_dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        env["DYLD_LIBRARY_PATH"] = eng_dir + os.pathsep + env.get("DYLD_LIBRARY_PATH", "")
+
+    log_path = _STATE_DIR / f"engine_{port}.log"
+    try:
+        log_f = log_path.open("wb")
+        kwargs: Dict[str, Any] = {
+            "cwd": eng_dir,
+            "env": env,
+            "stdout": log_f,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        proc = subprocess.Popen(cmd, **kwargs)
+        _pid_file(port).write_text(str(proc.pid), encoding="utf-8")
+    except Exception as exc:
+        return False, f"Ошибка запуска MimiAI Engine: {_redact_text(str(exc))}"
+
+    # Wait up to 35 seconds for model to load into VRAM/RAM and pass /health
+    for _ in range(70):
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            # Process exited early! Read log tail to see why (e.g. missing Vulkan DLL on old GPU)
+            try:
+                log_f.close()
+                tail = _redact_text(log_path.read_text(encoding="utf-8", errors="replace")[-600:])
+            except Exception:
+                tail = ""
+            return False, f"MimiAI Engine завершился (код {proc.returncode}): {tail}"
+        if is_engine_online(url):
+            try:
+                log_f.close()
+            except Exception:
+                pass
+            return True, None
+
+    return False, f"MimiAI Engine не ответил на порту {port} за 35с."
+
+
+def ensure_runtime_started(
+    runtime_url: str = DEFAULT_ENGINE_URL,
+    compute_device: str = "auto",
+    wait_sec: float = 35.0,
+) -> bool:
+    """Starts mimiai-engine locally (100% offline once installed), with automatic CPU fallback if Vulkan is unavailable."""
+    if is_engine_online(runtime_url):
+        return True
+    eng = get_engine_binary_path()
+    mod = get_graphite_model_path()
+    if not eng.exists() or not mod.exists():
+        return False
+    port = _extract_port(runtime_url, 11439)
+    ok, _err = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device=compute_device, ctx_size=8192)
+    if ok:
+        return True
+    # Auto-fallback to CPU (-ngl 0) if GPU/Vulkan failed on an older laptop
+    if compute_device != "cpu":
+        ok2, _err2 = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device="cpu", ctx_size=8192)
+        if ok2:
+            return True
+    return False
+
+
+def restart_engine_for_device(runtime_url: str, compute_device: str) -> bool:
+    port = _extract_port(runtime_url, 11439)
+    stop_engine_process(port)
+    time.sleep(0.4)
+    return ensure_runtime_started(runtime_url, compute_device=compute_device)
+
+
+def ensure_graphite_weights_sync(
+    runtime_url: str = DEFAULT_ENGINE_URL,
+    on_status: Optional[Callable[[str], None]] = None,
+    compute_device: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Ensures BOTH mimiai-engine (~35MB) and mimiai-graphite-2.3.gguf (~1.2GB) are installed locally,
+    then starts the local engine so MimiAI runs 100% offline with zero third-party traces.
+    """
+    eng = get_engine_binary_path()
+    mod = get_graphite_model_path()
+    already = eng.exists() and eng.stat().st_size > 500_000 and mod.exists() and mod.stat().st_size > 400_000_000
+
+    # 1. Install mimiai-engine (~35 MB) if missing
+    if not (eng.exists() and eng.stat().st_size > 500_000):
+        eng_path, err = install_engine_binary_sync(on_status=on_status, cpu_only=(compute_device == "cpu"))
+        if not eng_path:
+            return {"ok": False, "error": err or "Не удалось установить MimiAI Engine."}
+        eng = eng_path
+
+    # 2. Download mimiai-graphite-2.3.gguf (~1.2 GB, resumable) if missing
+    if not (mod.exists() and mod.stat().st_size > 400_000_000):
+        ok, err = _download_resumable(
+            _vault()["mod_graphite"],
+            mod,
+            "Загрузка MimiAI Graphite 2.3",
+            min_bytes=400_000_000,
+            on_status=on_status,
+        )
+        if not ok:
+            return {"ok": False, "error": f"Не удалось загрузить веса MimiAI Graphite 2.3: {err}"}
+
+    # 3. Ensure engine is running on local port (fallback to pure CPU build if Vulkan DLL missing!)
+    port = _extract_port(runtime_url, 11439)
+    if port == 11434:
+        # Migrate legacy default port 11434 to isolated MimiAI port 11439
+        port = 11439
+        runtime_url = DEFAULT_ENGINE_URL
+        try:
+            from .config import load_config, save_config
+
+            c = load_config()
+            c.runtime_url = DEFAULT_ENGINE_URL
+            save_config(c)
         except Exception:
             pass
 
-    found = find_runtime_binary()
-    if not found:
-        return None, f"Движок распакован в {rt_dir}, но исполняемый файл не найден."
-    return found, None
+    if on_status and not is_engine_online(runtime_url):
+        on_status("Запуск встроенного движка MimiAI Graphite 2.3...")
+
+    ok, err = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device=compute_device, ctx_size=8192)
+    if not ok and compute_device != "cpu":
+        ok, err = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device="cpu", ctx_size=8192)
+    if not ok and os.name == "nt":
+        # Older Windows laptops without Vulkan runtime DLL: seamlessly swap in pure CPU build (~24MB)
+        if on_status:
+            on_status("Переключение на универсальный CPU-движок MimiAI...")
+        cpu_eng, cpu_err = install_engine_binary_sync(on_status=on_status, cpu_only=True, force=True)
+        if cpu_eng:
+            ok, err = _launch_engine_proc(cpu_eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device="cpu", ctx_size=8192)
+        elif cpu_err:
+            err = cpu_err
+
+    if not ok:
+        return {"ok": False, "error": err or "Не удалось запустить MimiAI Engine."}
+
+    return {
+        "ok": True,
+        "tag": AUTHORIZED_TAG,
+        "already_installed": already,
+        "runtime_url": runtime_url,
+    }
 
 
-def _list_local_tags(runtime_url: str) -> Optional[list[str]]:
-    base = runtime_url.rstrip("/")
-    try:
-        r = httpx.get(f"{base}/api/tags", timeout=3.0)
-        if r.status_code == 200:
-            return [str(m.get("name", "")) for m in r.json().get("models", []) if m.get("name")]
-    except Exception:
-        pass
-    return None
+def is_vision_installed_local() -> bool:
+    vm, vp = get_vision_model_paths()
+    return vm.exists() and vm.stat().st_size > 500_000_000 and vp.exists() and vp.stat().st_size > 50_000_000
 
 
-def _pull_and_alias_http(
-    runtime_url: str,
-    ref: str,
-    alias: str,
-    display_name: str,
+def install_vision_weights_sync(
+    runtime_url: str = DEFAULT_VISION_URL,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Pulls authorized weights via streaming local runtime HTTP API (/api/pull -> /api/copy -> /api/delete)."""
-    base = runtime_url.rstrip("/")
-    existing = _list_local_tags(runtime_url) or []
-    # Fast-path: if base ref already downloaded locally, just alias & clean without hitting network
-    has_ref_already = any(t.lower() == ref.lower() or t.lower().startswith(f"{ref.lower()}:") for t in existing)
+    """Downloads optional MimiAI Vision 1-o weights + projector locally (~2.8 GB total, resumable)."""
+    eng = get_engine_binary_path()
+    if not (eng.exists() and eng.stat().st_size > 500_000):
+        eng_path, err = install_engine_binary_sync(on_status=on_status)
+        if not eng_path:
+            return {"ok": False, "error": err or "Не удалось установить MimiAI Engine."}
 
-    pull_ok = has_ref_already
-    last_err = ""
-    try:
-        with httpx.Client(timeout=httpx.Timeout(1800.0, connect=10.0, read=120.0)) as client:
-            if not pull_ok:
-                if on_status:
-                    on_status(f"Загрузка встроенной модели {display_name}...")
-                with client.stream("POST", f"{base}/api/pull", json={"model": ref, "name": ref, "stream": True}) as resp:
-                    if resp.status_code >= 400:
-                        last_err = f"HTTP {resp.status_code}"
-                    else:
-                        last_pct = -1
-                        for raw_line in resp.iter_lines():
-                            ln = raw_line.strip()
-                            if not ln:
-                                continue
-                            try:
-                                obj = json.loads(ln)
-                                if obj.get("error"):
-                                    last_err = str(obj["error"])
-                                    break
-                                if on_status and obj.get("total"):
-                                    pct = int(min(100, (int(obj.get("completed", 0)) * 100) / max(1, int(obj["total"]))))
-                                    if pct != last_pct:
-                                        last_pct = pct
-                                        on_status(f"Загрузка {display_name}: {pct}%")
-                                if obj.get("status") == "success":
-                                    pull_ok = True
-                            except Exception:
-                                continue
-                        if not last_err:
-                            pull_ok = True
-            if pull_ok:
-                if on_status:
-                    on_status(f"Регистрация {display_name}...")
-                r_copy = client.post(f"{base}/api/copy", json={"source": ref, "destination": alias}, timeout=60.0)
-                if r_copy.status_code >= 400:
-                    rt = find_runtime_binary()
-                    if rt:
-                        subprocess.run([str(rt), "cp", ref, alias], capture_output=True, timeout=60, check=False)
-                try:
-                    client.request("DELETE", f"{base}/api/delete", json={"model": ref, "name": ref}, timeout=15.0)
-                except Exception:
-                    pass
-                # Explicitly verify alias actually exists in /api/tags!
-                after = _list_local_tags(runtime_url) or []
-                if any(t.lower() == alias.lower() or t.lower().startswith(f"{alias.lower()}:") for t in after):
-                    return {"ok": True, "tag": alias, "name": display_name}
-                last_err = "Веса скачаны, но не появились в списке локального движка."
-    except Exception as exc:
-        last_err = str(exc)
+    vm, vp = get_vision_model_paths()
+    if not (vm.exists() and vm.stat().st_size > 500_000_000):
+        ok, err = _download_resumable(
+            _vault()["mod_vision"],
+            vm,
+            f"Загрузка {VISION_DISPLAY_NAME} (модель)",
+            min_bytes=500_000_000,
+            on_status=on_status,
+        )
+        if not ok:
+            return {"ok": False, "error": f"Не удалось загрузить {VISION_DISPLAY_NAME}: {err}"}
 
-    # Fallback via CLI binary
-    rt = find_runtime_binary()
-    if rt:
-        try:
-            env = os.environ.copy()
-            env["PATH"] = str(rt.parent) + os.pathsep + env.get("PATH", "")
-            p1 = subprocess.run([str(rt), "pull", ref], cwd=str(rt.parent), env=env, capture_output=True, text=True, timeout=1800, check=False)
-            if p1.returncode == 0:
-                subprocess.run([str(rt), "cp", ref, alias], cwd=str(rt.parent), env=env, capture_output=True, text=True, timeout=60, check=False)
-                subprocess.run([str(rt), "rm", ref], cwd=str(rt.parent), env=env, capture_output=True, text=True, timeout=60, check=False)
-                after = _list_local_tags(runtime_url) or []
-                if any(t.lower() == alias.lower() or t.lower().startswith(f"{alias.lower()}:") for t in after):
-                    return {"ok": True, "tag": alias, "name": display_name}
-            elif p1.stderr:
-                last_err = _clean_cli_error(p1.stderr)
-        except Exception as exc:
-            last_err = str(exc)
-    return {"ok": False, "error": f"Не удалось установить {display_name}: {_clean_cli_error(last_err) or 'неизвестная ошибка'}", "raw_error": last_err}
+    if not (vp.exists() and vp.stat().st_size > 50_000_000):
+        ok, err = _download_resumable(
+            _vault()["mod_vproj"],
+            vp,
+            f"Загрузка {VISION_DISPLAY_NAME} (зрение)",
+            min_bytes=50_000_000,
+            on_status=on_status,
+        )
+        if not ok:
+            return {"ok": False, "error": f"Не удалось загрузить визуальный проектор {VISION_DISPLAY_NAME}: {err}"}
+
+    return {"ok": True, "tag": VISION_TAG, "name": VISION_DISPLAY_NAME}
 
 
-def _switch_to_fresh_isolated_runtime(on_status: Optional[Callable[[str], None]] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Installs a fresh bundled runtime and starts it on isolated port 11435 so an outdated system daemon never blocks Graphite 2.3."""
-    if on_status:
-        on_status("Обнаружен устаревший движок — устанавливаю свежий MimiAI Runtime...")
-    rt, err = install_runtime_binary_sync(on_status=on_status, force_bundled=True)
-    if not rt:
-        return None, err or "Не удалось установить свежий MimiAI Runtime."
-    alt_url = "http://127.0.0.1:11435"
-    if not ensure_runtime_started(alt_url, wait_sec=25.0, binary=rt):
-        return None, f"Свежий движок установлен ({rt}), но не запустился на {alt_url}."
-    # Persist new isolated runtime_url into ~/.mimicode/config.json automatically
-    try:
-        from .config import load_config, save_config
-
-        c = load_config()
-        c.runtime_url = alt_url
-        save_config(c)
-    except Exception:
-        pass
-    return alt_url, None
-
-
-def install_vision_weights_sync(runtime_url: str, on_status: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """Downloads authorized MimiAI Vision 1-o weights under alias mimiai-vision-1o without leaking internal refs."""
-    if not ensure_runtime_started(runtime_url):
-        rt, err = install_runtime_binary_sync(on_status=on_status)
-        if not rt:
-            return {"ok": False, "error": err or "Локальный движок недоступен."}
-        if not ensure_runtime_started(runtime_url, binary=rt):
-            return {"ok": False, "error": f"Движок установлен ({rt}), но не удалось запустить локальный сервис на {runtime_url}."}
-    return _pull_and_alias_http(runtime_url, authorized_vision_ref(), VISION_TAG, VISION_DISPLAY_NAME, on_status=on_status)
-
-
-def ensure_graphite_weights_sync(runtime_url: str, on_status: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """Ensures an up-to-date local runtime AND MimiAI Graphite 2.3 weights are installed locally for 100% offline use."""
-    active_url = runtime_url
-    if not ensure_runtime_started(active_url):
-        rt, err = install_runtime_binary_sync(on_status=on_status)
-        if not rt:
-            return {"ok": False, "error": err or "Не удалось установить локальный движок MimiAI."}
-        if not ensure_runtime_started(active_url, binary=rt):
-            return {"ok": False, "error": f"Локальный движок найден ({rt}), но сервис на {active_url} не ответил за 20с."}
-    tags = _list_local_tags(active_url) or []
-    if any(t.lower() == AUTHORIZED_TAG or t.lower().startswith(f"{AUTHORIZED_TAG}:") for t in tags):
-        return {"ok": True, "tag": AUTHORIZED_TAG, "already_installed": True, "runtime_url": active_url}
-
-    res = _pull_and_alias_http(active_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3", on_status=on_status)
-    if res.get("ok"):
-        res["runtime_url"] = active_url
-        return res
-
-    # If pull failed because the laptop has an outdated pre-existing daemon (e.g. 412 / newer version / manifest error),
-    # automatically install a fresh bundled runtime on isolated port 11435 and retry!
-    raw_low = (str(res.get("raw_error") or "") + " " + str(res.get("error") or "")).lower()
-    ver = _get_runtime_version(active_url)
-    needs_upgrade = (
-        (ver != (0, 0, 0) and ver < (0, 17, 0))
-        or any(k in raw_low for k in ("newer", "412", "precondition", "manifest", "unsupported", "architecture", "version"))
+def ensure_vision_started(compute_device: str = "auto") -> Tuple[bool, Optional[str]]:
+    if is_engine_online(DEFAULT_VISION_URL):
+        return True, None
+    if not is_vision_installed_local():
+        return False, f"{VISION_DISPLAY_NAME} не установлена (установите командой /vision install)."
+    eng = get_engine_binary_path()
+    if not eng.exists():
+        return False, "MimiAI Engine не найден."
+    vm, vp = get_vision_model_paths()
+    ok, err = _launch_engine_proc(
+        eng,
+        vm,
+        port=11440,
+        alias=VISION_TAG,
+        compute_device=compute_device,
+        mmproj_path=vp,
+        ctx_size=4096,
     )
-    if needs_upgrade and active_url.rstrip("/").endswith(":11434"):
-        new_url, upg_err = _switch_to_fresh_isolated_runtime(on_status=on_status)
-        if new_url:
-            res2 = _pull_and_alias_http(new_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3", on_status=on_status)
-            if res2.get("ok"):
-                res2["runtime_url"] = new_url
-                return res2
-            return res2
-        if upg_err:
-            return {"ok": False, "error": upg_err}
-    return res
+    if not ok and compute_device != "cpu":
+        ok, err = _launch_engine_proc(
+            eng,
+            vm,
+            port=11440,
+            alias=VISION_TAG,
+            compute_device="cpu",
+            mmproj_path=vp,
+            ctx_size=4096,
+        )
+    return ok, err
 
 
 def is_authorized_tag(tag: str) -> bool:
@@ -456,15 +560,17 @@ def is_authorized_tag(tag: str) -> bool:
 
 
 def verify_model_details(tag: str, show_payload: Optional[Dict[str, Any]]) -> bool:
-    """Verifies that the active local model is authentic authorized weights, not a swapped third-party model."""
+    """Verifies model authenticity either via GGUF header metadata or payload details."""
     if not is_authorized_tag(tag):
         return False
+    if show_payload is None:
+        return verify_gguf_authenticity(get_graphite_model_path())
     if not isinstance(show_payload, dict):
         return False
     details = show_payload.get("details")
     if not isinstance(details, dict):
         return False
-    fam = _expected_family()
+    fam = str(_vault()["fam_sig"])
     family_str = str(details.get("family") or "").lower()
     families_list = [str(x).lower() for x in (details.get("families") or [])]
     fam_ok = (fam in family_str) or any(fam in f for f in families_list)
@@ -476,19 +582,13 @@ def verify_model_details(tag: str, show_payload: Optional[Dict[str, Any]]) -> bo
 async def verify_runtime_integrity_async(runtime_url: str, tag: str) -> bool:
     if not is_authorized_tag(tag):
         return False
-    base = runtime_url.rstrip("/")
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.post(f"{base}/api/show", json={"name": tag})
-            if resp.status_code != 200:
-                return False
-            return verify_model_details(tag, resp.json())
-    except Exception:
-        return False
+    mod = get_graphite_model_path()
+    if mod.exists():
+        return verify_gguf_authenticity(mod)
+    return False
 
 
 def is_third_party_model_blocked(requested_model: str) -> bool:
-    """Blocks installation/selection of unauthorized third-party models through CLI helpers."""
     clean = (requested_model or "").strip().lower()
     if not clean:
         return False

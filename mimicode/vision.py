@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -11,10 +10,12 @@ from typing import Any, Dict, Optional
 import httpx
 
 from ._rt_codec import (
+    DEFAULT_VISION_URL,
     VISION_DISPLAY_NAME,
     VISION_TAG,
-    ensure_runtime_started,
+    ensure_vision_started,
     install_vision_weights_sync,
+    is_vision_installed_local,
 )
 from .config import CLIConfig
 
@@ -25,7 +26,6 @@ def _capture_screen_png_bytes() -> Optional[bytes]:
         from PIL import ImageGrab  # type: ignore
 
         img = ImageGrab.grab()
-        # Downscale slightly if > 1600px wide for faster local VLM inference
         if img.width > 1600:
             ratio = 1600 / float(img.width)
             img = img.resize((1600, max(1, int(img.height * ratio))))
@@ -48,25 +48,16 @@ def _capture_screen_png_bytes() -> Optional[bytes]:
 
 class VisionEngine:
     """
-    Visual inspection engine powered by MimiAI Vision 1-o.
+    Visual inspection engine powered by native MimiAI Vision 1-o (runs on isolated local port 11440).
     Can be called autonomously by MimiAI Graphite 2.3 (for 3D models, UI layout checks, $computer)
     or forced manually by the user via /vision.
     """
 
     async def is_installed(self, cfg: CLIConfig) -> bool:
-        base = cfg.runtime_url.rstrip("/")
-        try:
-            async with httpx.AsyncClient(timeout=2.5) as client:
-                r = await client.get(f"{base}/api/tags")
-                if r.status_code != 200:
-                    return False
-                names = [str(m.get("name", "")).lower() for m in r.json().get("models", [])]
-                return any(n == VISION_TAG or n.startswith(f"{VISION_TAG}:") for n in names)
-        except Exception:
-            return False
+        return await asyncio.to_thread(is_vision_installed_local)
 
-    async def install(self, cfg: CLIConfig) -> Dict[str, Any]:
-        return await asyncio.to_thread(install_vision_weights_sync, cfg.runtime_url)
+    async def install(self, cfg: CLIConfig, on_status: Any = None) -> Dict[str, Any]:
+        return await asyncio.to_thread(install_vision_weights_sync, DEFAULT_VISION_URL, on_status)
 
     async def analyze(
         self,
@@ -81,12 +72,15 @@ class VisionEngine:
                 "error": f"{VISION_DISPLAY_NAME} отключена в настройках. Включите через /vision on.",
             }
 
-        await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url)
         if not await self.is_installed(cfg):
             return {
                 "ok": False,
                 "error": f"{VISION_DISPLAY_NAME} не установлена (экономия памяти). Установите командой: /vision install",
             }
+
+        started, start_err = await asyncio.to_thread(ensure_vision_started, cfg.compute_device)
+        if not started:
+            return {"ok": False, "error": start_err or f"Не удалось запустить {VISION_DISPLAY_NAME}."}
 
         img_bytes: Optional[bytes] = None
         resolved_source = target
@@ -120,13 +114,6 @@ class VisionEngine:
             return {"ok": False, "error": "Не удалось получить изображение/скриншот для анализа."}
 
         img_b64 = base64.b64encode(img_bytes).decode("ascii")
-        opts: Dict[str, Any] = {"temperature": 0.15, "num_ctx": 4096, "num_predict": 1024}
-        dev = (cfg.compute_device or "auto").strip().lower()
-        if dev == "cpu":
-            opts["num_gpu"] = 0
-        elif dev == "gpu":
-            opts["num_gpu"] = 99
-
         sys_msg = (
             f"Ты — визуальный анализатор {VISION_DISPLAY_NAME} команды MimiAI. "
             "Отвечай чётко, технически и по-русски. Если проверяешь интерфейс, 3D-модель или сцену — "
@@ -136,30 +123,37 @@ class VisionEngine:
         payload = {
             "model": VISION_TAG,
             "stream": False,
-            "think": False,
-            "keep_alive": "10m",
-            "options": opts,
+            "temperature": 0.15,
+            "max_tokens": 1024,
+            "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": sys_msg},
                 {
                     "role": "user",
-                    "content": prompt.strip() or "Проанализируй изображение: опиши, что на нём, и укажи любые визуальные дефекты.",
-                    "images": [img_b64],
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": prompt.strip() or "Проанализируй изображение: опиши, что на нём, и укажи любые визуальные дефекты.",
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                        },
+                    ],
                 },
             ],
         }
 
-        base = cfg.runtime_url.rstrip("/")
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
-                resp = await client.post(f"{base}/api/chat", json=payload)
+                resp = await client.post(f"{DEFAULT_VISION_URL}/v1/chat/completions", json=payload)
                 if resp.status_code >= 400:
                     return {
                         "ok": False,
                         "error": f"Ошибка {VISION_DISPLAY_NAME} (HTTP {resp.status_code}): {resp.text[:200]}",
                     }
-                data = resp.json()
-                text = ((data.get("message") or {}).get("content") or "").strip()
+                choices = resp.json().get("choices") or []
+                text = (((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
                 text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
                 return {
                     "ok": True,

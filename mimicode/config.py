@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal
 
 from . import MODEL_DISPLAY_NAME
-from ._rt_codec import AUTHORIZED_TAG, FALLBACK_LABEL, is_authorized_tag
+from ._rt_codec import AUTHORIZED_TAG, DEFAULT_ENGINE_URL, FALLBACK_LABEL, is_authorized_tag
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATE_DIR = Path.home() / ".mimicode"
@@ -58,7 +58,7 @@ THEME_STYLES: Dict[str, Dict[str, str]] = {
 @dataclass
 class CLIConfig:
     model_display_name: str = MODEL_DISPLAY_NAME
-    runtime_url: str = "http://127.0.0.1:11434"
+    runtime_url: str = DEFAULT_ENGINE_URL
     runtime_model: str = AUTHORIZED_TAG
     compute_device: Literal["auto", "gpu", "cpu"] = "auto"
     permission_mode: Literal["FULL_PERMISSION", "ASK_MODE"] = "FULL_PERMISSION"
@@ -95,6 +95,9 @@ def load_config() -> CLIConfig:
     env_url = os.environ.get("MIMICODE_RUNTIME_URL", "").strip()
     if env_url:
         cfg.runtime_url = env_url
+    elif cfg.runtime_url.rstrip("/") in ("http://127.0.0.1:11434", "http://localhost:11434", "http://127.0.0.1:11435"):
+        # Seamlessly migrate legacy port configs to native isolated MimiAI Engine port 11439
+        cfg.runtime_url = DEFAULT_ENGINE_URL
     env_model = os.environ.get("MIMICODE_RUNTIME_MODEL", "").strip()
     if env_model:
         cfg.runtime_model = env_model

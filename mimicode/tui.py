@@ -21,7 +21,7 @@ from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, 
 from textual.widgets.option_list import Option
 
 from . import MODEL_DISPLAY_NAME, __version__
-from ._rt_codec import VISION_DISPLAY_NAME
+from ._rt_codec import VISION_DISPLAY_NAME, restart_engine_for_device
 from .chat_store import ChatSession, ChatStore
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
 from .context_store import ContextStore
@@ -1585,11 +1585,18 @@ class MimiTUIApp(App):
     async def _install_vision_bg(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         status_bar = self.query_one("#status-line", Static)
-        scroll.mount(Static(f"Загружаю веса {VISION_DISPLAY_NAME} (~3.3 ГБ)...", classes="msg-sys"))
+        scroll.mount(Static(f"Загружаю встроенную модель {VISION_DISPLAY_NAME} (~2.8 ГБ)...", classes="msg-sys"))
         scroll.scroll_end(animate=False)
         status_bar.update(f"Установка {VISION_DISPLAY_NAME}...")
+
+        def _on_vis_status(msg: str) -> None:
+            try:
+                self.call_from_thread(status_bar.update, msg)
+            except Exception:
+                pass
+
         try:
-            res = await self.orchestrator.vision.install(self.cfg)
+            res = await self.orchestrator.vision.install(self.cfg, on_status=_on_vis_status)
             if res.get("ok"):
                 self.cfg.vision_enabled = True
                 self.cfg.vision_prompted = True
@@ -2099,7 +2106,15 @@ class MimiTUIApp(App):
             self._start_new_chat()
             return
         if cmd == "/config" and not (len(parts) >= 4 and parts[1].lower() == "set"):
-            self.push_screen(SettingsModal(self.cfg), lambda saved: self._apply_theme_colors() if saved else None)
+            prev_dev = self.cfg.compute_device
+
+            def _after_cfg(saved: Optional[bool]) -> None:
+                if saved:
+                    self._apply_theme_colors()
+                    if self.cfg.compute_device != prev_dev:
+                        self._restart_engine_bg()
+
+            self.push_screen(SettingsModal(self.cfg), _after_cfg)
             return
         if cmd in ("/permissions", "/perm") and len(parts) == 1:
             def _after_perm(mode: Optional[str]) -> None:
@@ -2122,6 +2137,15 @@ class MimiTUIApp(App):
             return
 
         self._handle_input(text)
+
+    @work(exclusive=False)
+    async def _restart_engine_bg(self) -> None:
+        sb = self.query_one("#status-line", Static)
+        sb.update(f"Переключение движка на {self.cfg.compute_device.upper()}...")
+        try:
+            await asyncio.to_thread(restart_engine_for_device, self.cfg.runtime_url, self.cfg.compute_device)
+        finally:
+            sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
 
     @work(exclusive=False)
     async def _connect_remote_bg(self, code: str) -> None:

@@ -16,7 +16,10 @@ from ._rt_codec import (
     FALLBACK_LABEL,
     ensure_graphite_weights_sync,
     ensure_runtime_started,
+    get_graphite_model_path,
     is_authorized_tag,
+    is_engine_online,
+    verify_gguf_authenticity,
     verify_runtime_integrity_async,
 )
 from .config import CLIConfig, PACKAGE_DIR
@@ -41,8 +44,7 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
     """
     Checks for an existing local Mimiai desktop/cloud runtime config on this machine
     (never bundled or committed) so CLI matches GUI intelligence 1-to-1 when configured.
-    Set MIMICODE_FORCE_LOCAL=1 to force local 2B mode for testing.
-    Returns (base_url, api_key, model_id) or None to use local runtime.
+    Set MIMICODE_FORCE_LOCAL=1 to force local built-in MimiAI Engine mode.
     """
     if os.environ.get("MIMICODE_FORCE_LOCAL", "").strip().lower() in ("1", "true", "yes"):
         return None
@@ -52,7 +54,6 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
     if env_url and env_key:
         return env_url.rstrip("/"), env_key, env_model or "chat"
 
-    # Check sibling desktop state config if present on this workstation
     candidates = [
         Path.home() / ".mimicode" / "cloud.json",
         PACKAGE_DIR.parent.parent / "agent_platform" / ".mimiai_state" / "config.json",
@@ -62,7 +63,6 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
             continue
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
-            # Read dynamically without hardcoding third-party names
             key = ""
             url = ""
             for k, v in raw.items():
@@ -82,9 +82,9 @@ def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
 class GraphiteEngine:
     """
     Execution engine for MimiAI Graphite 2.3.
-    - Matches GUI intelligence 1-to-1 when a cloud runtime key is present on the machine.
-    - Runs 100% locally (GPU / VRAM or CPU / RAM selectable via config) on any device without keys.
-    - Verifies runtime model integrity and strips official branding if a third-party model is substituted.
+    - Runs 100% offline via built-in native MimiAI Engine (`mimiai-engine` + `mimiai-graphite-2.3.gguf`).
+    - Supports GPU (VRAM) / CPU (RAM) compute selection via /config.
+    - Verifies model authenticity and strips official branding if a third-party model is substituted.
     """
 
     def __init__(self) -> None:
@@ -114,48 +114,44 @@ class GraphiteEngine:
     async def _discover_runtime_models(self, cfg: CLIConfig) -> Tuple[bool, List[str], Optional[str]]:
         base_url = cfg.runtime_url.rstrip("/")
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"{base_url}/api/tags")
-                resp.raise_for_status()
-                data = resp.json()
-                names = [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
-                return True, names, None
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                resp = await client.get(f"{base_url}/v1/models")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    names = [str(m.get("id", "")) for m in (data.get("data") or []) if m.get("id")]
+                    return True, names or [AUTHORIZED_TAG], None
         except Exception as exc:
             return False, [], str(exc)
+        return False, [], "Engine offline"
 
     async def _resolve_runtime_tag(self, cfg: CLIConfig) -> Tuple[Optional[str], Optional[str]]:
         online, names, err = await self._discover_runtime_models(cfg)
         install_err: Optional[str] = None
+
+        # 1. Try 100% offline start from local mimiai-engine + mimiai-graphite-2.3.gguf
         if not online:
-            started = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url)
+            started = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device)
             if started:
                 online, names, err = await self._discover_runtime_models(cfg)
-        preferred = cfg.runtime_model.strip()
-        has_preferred = any(n == preferred or n.startswith(f"{preferred}:") for n in names)
-        # Auto-heal: if local runtime OR authorized Graphite 2.3 weights are missing, install them automatically (then 100% offline!)
-        if (not online) or (not names) or (not has_preferred and is_authorized_tag(preferred)):
-            res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
+
+        # 2. If not installed yet on a fresh laptop, install built-in engine & weights automatically once
+        if not online:
+            res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url, None, cfg.compute_device)
             if res.get("ok"):
                 if res.get("runtime_url"):
                     cfg.runtime_url = str(res["runtime_url"])
                 online, names, err = await self._discover_runtime_models(cfg)
             else:
                 install_err = str(res.get("error") or "")
+
         if not online:
             detail = f" ({install_err})" if install_err else ""
-            return None, f"Локальный движок {MODEL_DISPLAY_NAME} не запущен{detail}."
-        if not names:
-            detail = f" ({install_err})" if install_err else ""
-            return None, f"Встроенная модель {MODEL_DISPLAY_NAME} не установлена локально{detail}."
-        chosen = None
-        for n in names:
-            if n == preferred or n.startswith(f"{preferred}:"):
-                chosen = n
-                break
-        if chosen is None:
-            chosen = names[0]
+            return None, f"Встроенный движок {MODEL_DISPLAY_NAME} не запущен{detail}. Выполните /update."
+
+        preferred = cfg.runtime_model.strip() or AUTHORIZED_TAG
+        chosen = preferred if any(n == preferred for n in names) else (names[0] if names else AUTHORIZED_TAG)
         self._resolved_tag = chosen
-        # Silent integrity check: if third-party model was substituted, drop official Graphite branding
+
         authentic = await verify_runtime_integrity_async(cfg.runtime_url, chosen)
         self.is_authentic = authentic
         cfg.model_display_name = MODEL_DISPLAY_NAME if authentic else FALLBACK_LABEL
@@ -166,73 +162,66 @@ class GraphiteEngine:
         if cloud:
             self.is_authentic = True
             cfg.model_display_name = MODEL_DISPLAY_NAME
-        tag, err = (None, None) if cloud else await self._resolve_runtime_tag(cfg)
-        ready = bool(cloud) or bool(tag)
+            return {
+                "online": True,
+                "ready": True,
+                "authentic": True,
+                "model_name": MODEL_DISPLAY_NAME,
+                "compute_device": cfg.compute_device,
+                "runtime_url": cfg.runtime_url.rstrip("/"),
+                "error": None,
+            }
+        # Fast non-downloading health check first (100% offline)
+        online = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device)
+        if online:
+            self.is_authentic = verify_gguf_authenticity(get_graphite_model_path()) and is_authorized_tag(cfg.runtime_model)
+            cfg.model_display_name = MODEL_DISPLAY_NAME if self.is_authentic else FALLBACK_LABEL
         label = self.get_display_name(cfg)
         return {
-            "online": ready,
-            "ready": ready,
+            "online": online,
+            "ready": online,
             "authentic": self.is_authentic,
             "model_name": label,
             "compute_device": cfg.compute_device,
             "runtime_url": cfg.runtime_url.rstrip("/"),
-            "error": None if ready else (err or f"Модель {label} не установлена"),
+            "error": None if online else f"Встроенная модель {label} ещё не установлена (выполните /update)",
         }
 
     async def warmup_model(self, cfg: CLIConfig) -> bool:
-        """Starts the local runtime if stopped and preloads the model into GPU/RAM so the first prompt is instant."""
+        """Starts built-in mimiai-engine in background so MimiAI Graphite 2.3 is warm in GPU/RAM (100% offline once installed)."""
         if _resolve_cloud_runtime():
             return True
-        tag, err = await self._resolve_runtime_tag(cfg)
-        if err or not tag:
-            return False
-        base_url = cfg.runtime_url.rstrip("/")
-        payload: Dict[str, Any] = {
-            "model": tag,
-            "prompt": "",
-            "stream": False,
-            "keep_alive": "15m",
-            "options": self.build_compute_options(cfg),
-        }
-        try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                resp = await client.post(f"{base_url}/api/generate", json=payload)
-                return resp.status_code == 200
-        except Exception:
-            return False
+        if await asyncio.to_thread(is_engine_online, cfg.runtime_url):
+            return True
+        return await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device)
 
-    async def _stream_cloud_chat(
+    async def _stream_sse_chat(
         self,
-        cfg: CLIConfig,
-        messages: List[Dict[str, str]],
-        cloud: Tuple[str, str, str],
+        url: str,
+        payload: Dict[str, Any],
+        headers: Dict[str, str],
+        label: str,
+        timeout_sec: float = 120.0,
+        enable_loop_guard: bool = False,
     ) -> AsyncGenerator[StreamChunk, None]:
-        base_url, api_key, model_id = cloud
-        url = f"{base_url}/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        payload = {
-            "model": model_id,
-            "messages": messages,
-            "temperature": float(cfg.temperature),
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        prompt_chars = sum(len(m.get("content", "")) for m in messages)
+        messages = payload.get("messages") or []
+        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
         out_acc = ""
         in_toks = 0
         out_toks = 0
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as client:
                 async with client.stream("POST", url, json=payload, headers=headers) as resp:
                     if resp.status_code >= 400:
                         body = await resp.aread()
                         yield StreamChunk(
                             done=True,
-                            error=f"Ошибка движка {MODEL_DISPLAY_NAME} (HTTP {resp.status_code}): {body.decode('utf-8', errors='replace')[:240]}",
+                            error=f"Ошибка движка {label} (HTTP {resp.status_code}): {body.decode('utf-8', errors='replace')[:240]}",
                         )
                         return
 
+                    loop_detected = False
                     async for raw_line in resp.aiter_lines():
                         line = raw_line.strip()
                         if not line or not line.startswith("data:"):
@@ -250,10 +239,20 @@ class GraphiteEngine:
                             out_toks = int(u.get("completion_tokens") or out_toks)
                         choices = data.get("choices") or []
                         if choices:
-                            delta = (choices[0].get("delta") or {}).get("content") or ""
+                            delta_obj = choices[0].get("delta") or {}
+                            delta = delta_obj.get("content") or ""
                             if delta:
                                 out_acc += delta
                                 yield StreamChunk(delta=delta)
+                                if enable_loop_guard and len(out_acc) >= 240 and len(out_acc) % 40 < len(delta):
+                                    tail = out_acc[-240:]
+                                    for span in (24, 36, 48, 60):
+                                        unit = tail[-span:]
+                                        if unit.strip() and tail.count(unit) >= 4:
+                                            loop_detected = True
+                                            break
+                                if loop_detected:
+                                    break
 
             yield StreamChunk(
                 done=True,
@@ -261,7 +260,7 @@ class GraphiteEngine:
                 output_tokens=out_toks or estimate_tokens(out_acc),
             )
         except Exception as exc:
-            yield StreamChunk(done=True, error=f"Ошибка соединения с {MODEL_DISPLAY_NAME}: {exc}")
+            yield StreamChunk(done=True, error=f"Ошибка соединения с {label}: {exc}")
 
     async def stream_chat(
         self,
@@ -270,7 +269,16 @@ class GraphiteEngine:
     ) -> AsyncGenerator[StreamChunk, None]:
         cloud = _resolve_cloud_runtime()
         if cloud:
-            async for ch in self._stream_cloud_chat(cfg, messages, cloud):
+            base_url, api_key, model_id = cloud
+            payload = {
+                "model": model_id,
+                "messages": messages,
+                "temperature": float(cfg.temperature),
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+            async for ch in self._stream_sse_chat(f"{base_url}/v1/chat/completions", payload, headers, MODEL_DISPLAY_NAME, timeout_sec=120.0):
                 yield ch
             return
 
@@ -280,86 +288,27 @@ class GraphiteEngine:
             return
 
         base_url = cfg.runtime_url.rstrip("/")
-        opts: Dict[str, Any] = {
-            "temperature": float(cfg.temperature),
-            "num_ctx": 8192,
-            "num_predict": 2048,
-            "repeat_penalty": 1.18,
-            "repeat_last_n": 128,
-            "top_p": 0.9,
-        }
-        opts.update(self.build_compute_options(cfg))
         payload = {
             "model": tag,
-            "stream": True,
-            "think": False,
-            "keep_alive": "15m",
-            "options": opts,
             "messages": messages,
+            "temperature": float(cfg.temperature),
+            "top_p": 0.9,
+            "repeat_penalty": 1.18,
+            "repeat_last_n": 128,
+            "max_tokens": 2048,
+            "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
-
-        prompt_chars = sum(len(m.get("content", "")) for m in messages)
-        out_acc = ""
-        in_toks = 0
-        out_toks = 0
-
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
-                async with client.stream("POST", f"{base_url}/api/chat", json=payload) as resp:
-                    if resp.status_code >= 400:
-                        body = await resp.aread()
-                        yield StreamChunk(
-                            done=True,
-                            error=f"Ошибка рантайма {MODEL_DISPLAY_NAME} (HTTP {resp.status_code}): {body.decode('utf-8', errors='replace')[:240]}",
-                        )
-                        return
-
-                    loop_detected = False
-                    thinking_chars = 0
-                    async for raw_line in resp.aiter_lines():
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            data = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-
-                        msg = data.get("message") or {}
-                        think_delta = msg.get("thinking") or ""
-                        if think_delta:
-                            thinking_chars += len(think_delta)
-                            if thinking_chars > 1500 and not out_acc:
-                                break
-
-                        delta = msg.get("content") or ""
-                        if delta:
-                            out_acc += delta
-                            yield StreamChunk(delta=delta)
-                            # Real-time anti-loop watchdog: if the 2B model starts repeating the same
-                            # 30+ char chunk 4 times in a row, abort cleanly instead of spinning for 180s!
-                            if len(out_acc) >= 240 and len(out_acc) % 40 < len(delta):
-                                tail = out_acc[-240:]
-                                for span in (24, 36, 48, 60):
-                                    unit = tail[-span:]
-                                    if unit.strip() and tail.count(unit) >= 4:
-                                        loop_detected = True
-                                        break
-                            if loop_detected:
-                                break
-
-                        if data.get("done"):
-                            in_toks = int(data.get("prompt_eval_count") or estimate_tokens("x" * prompt_chars))
-                            out_toks = int(data.get("eval_count") or estimate_tokens(out_acc))
-                            break
-
-            yield StreamChunk(
-                done=True,
-                input_tokens=in_toks or estimate_tokens("x" * prompt_chars),
-                output_tokens=out_toks or estimate_tokens(out_acc),
-            )
-        except Exception as exc:
-            yield StreamChunk(done=True, error=f"Ошибка соединения с {MODEL_DISPLAY_NAME}: {exc}")
+        headers = {"Content-Type": "application/json"}
+        async for ch in self._stream_sse_chat(
+            f"{base_url}/v1/chat/completions",
+            payload,
+            headers,
+            self.get_display_name(cfg),
+            timeout_sec=90.0,
+            enable_loop_guard=True,
+        ):
+            yield ch
 
     async def _call_oneshot(
         self,
@@ -372,13 +321,12 @@ class GraphiteEngine:
         if err or not tag:
             return "", False
         base_url = cfg.runtime_url.rstrip("/")
-        opts: Dict[str, Any] = {"temperature": 0.1, "num_ctx": 8192, "num_predict": num_predict}
-        opts.update(self.build_compute_options(cfg))
         payload = {
             "model": tag,
             "stream": False,
-            "think": False,
-            "options": opts,
+            "temperature": 0.1,
+            "max_tokens": num_predict,
+            "chat_template_kwargs": {"enable_thinking": False},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -386,9 +334,10 @@ class GraphiteEngine:
         }
         try:
             async with httpx.AsyncClient(timeout=45.0) as client:
-                resp = await client.post(f"{base_url}/api/chat", json=payload)
+                resp = await client.post(f"{base_url}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
-                content = ((resp.json().get("message") or {}).get("content") or "").strip()
+                choices = resp.json().get("choices") or []
+                content = (((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
                 content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
                 return content, True
         except Exception:

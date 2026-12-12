@@ -14,13 +14,13 @@ from . import _rt_codec
 from .config import PACKAGE_DIR, STATE_DIR, load_config
 
 
-def _ensure_graphite_fresh(runtime_url: str, on_status: Any = None) -> Dict[str, Any]:
+def _ensure_graphite_fresh(runtime_url: str, on_status: Any = None, compute_device: str = "auto") -> Dict[str, Any]:
     """Reloads _rt_codec from disk first so newly updated runtime-install logic runs immediately without restart."""
     try:
         mod = importlib.reload(_rt_codec)
     except Exception:
         mod = _rt_codec
-    return mod._ensure_graphite_fresh(runtime_url, on_status)
+    return mod.ensure_graphite_weights_sync(runtime_url, on_status=on_status, compute_device=compute_device)
 
 REPO_OWNER = "Mimimitya"
 REPO_NAME = "mimicode-cli"
@@ -117,7 +117,7 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
         return {"ok": False, "error": f"Не удалось проверить обновления: {check.get('error')}"}
     if not check.get("available"):
         cfg = load_config()
-        w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status)
+        w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status, cfg.compute_device)
         if not w_res.get("ok"):
             return {
                 "ok": False,
@@ -177,7 +177,7 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
 
             _save_sha(check["remote_sha_full"])
             cfg = load_config()
-            w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status)
+            w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status, cfg.compute_device)
             if not w_res.get("ok"):
                 w_note = f" (Внимание: модель не установилась — {w_res.get('error')})"
             elif not w_res.get("already_installed"):
@@ -256,7 +256,7 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
 
         _save_sha(check["remote_sha_full"])
         cfg = load_config()
-        w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status)
+        w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status, cfg.compute_device)
         if not w_res.get("ok"):
             w_note = f" (Внимание: модель не установилась — {w_res.get('error')})"
         elif not w_res.get("already_installed"):

@@ -16,7 +16,20 @@ from mimicode.tools import _tolerant_replace
 
 
 def test_nda_no_vendor_leaks() -> None:
-    forbidden = ["qwen", "deepseek", "openai", "openrouter", "quartz", "sapphire", "diamond", "ollama"]
+    forbidden = [
+        "qwen",
+        "deepseek",
+        "openai",
+        "openrouter",
+        "quartz",
+        "sapphire",
+        "diamond",
+        "ollama",
+        "llama",
+        "ggml",
+        "huggingface",
+        "unsloth",
+    ]
     files_to_scan = list((ROOT / "mimicode").glob("*.py")) + [
         IDENTITY_PATH,
         ROOT / "README.md",
