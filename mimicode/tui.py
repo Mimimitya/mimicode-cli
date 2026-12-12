@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 from rich.syntax import Syntax
 from rich.text import Text
@@ -1799,22 +1799,34 @@ class MimiTUIApp(App):
             banner.remove_class("processing")
             banner.update("")
 
-    def _mount_answer(self, scroll: VerticalScroll, answer_text: str) -> None:
-        """Mounts answer prose as Markdown and every fenced code block inside a grey CodeBlockWidget with Copy button."""
-        text = str(answer_text or "")
-        pattern = re.compile(r"```([a-zA-Z0-9_-]*)\r?\n(.*?)```", flags=re.DOTALL)
+    def _build_answer_widgets(self, answer_text: str) -> List[Any]:
+        """Splits answer prose into Markdown widgets and fenced code blocks into grey CodeBlockWidgets."""
+        raw = str(answer_text or "").strip()
+        if not raw:
+            return []
+        # Strip leaked XML/tool markers that Markdown parsers swallow as invisible HTML
+        cleaned = re.sub(r"<[｜|][^>]*>", "", raw).strip() or raw
+        pattern = re.compile(r"```([a-zA-Z0-9_+-]*)\r?\n(.*?)```", flags=re.DOTALL)
         pos = 0
-        for m in pattern.finditer(text):
-            before = text[pos : m.start()].strip()
+        widgets: List[Any] = []
+        for m in pattern.finditer(cleaned):
+            before = cleaned[pos : m.start()].strip()
             if before:
-                scroll.mount(Markdown(before, classes="msg-answer"))
+                widgets.append(Markdown(before, classes="msg-answer"))
             lang = m.group(1) or "code"
             code = m.group(2).rstrip("\r\n")
-            scroll.mount(CodeBlockWidget(code=code, lang=lang))
+            widgets.append(CodeBlockWidget(code=code, lang=lang))
             pos = m.end()
-        tail = text[pos:].strip()
+        tail = cleaned[pos:].strip()
         if tail:
-            scroll.mount(Markdown(tail, classes="msg-answer"))
+            widgets.append(Markdown(tail, classes="msg-answer"))
+        if not widgets:
+            widgets.append(Static(cleaned, classes="msg-answer"))
+        return widgets
+
+    def _mount_answer(self, scroll: VerticalScroll, answer_text: str) -> None:
+        for w in self._build_answer_widgets(answer_text):
+            scroll.mount(w)
 
     @work(exclusive=True)
     async def _resume_chat(self, chat_id: str) -> None:
@@ -1826,23 +1838,28 @@ class MimiTUIApp(App):
         self.query_one("#top-meta", Static).update(self._meta_text())
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         await scroll.remove_children()
-        scroll.mount(Static(f"Продолжен чат: {sess.title}  ·  Папка: {sess.workspace_path}", classes="msg-sys"))
+        await scroll.mount(Static(f"Продолжен чат: {sess.title}  ·  Папка: {sess.workspace_path}", classes="msg-sys"))
         for m in sess.messages:
             if m.get("role") == "user":
-                scroll.mount(Static(f"Вы: {m.get('text', '')}", classes="msg-user"))
+                await scroll.mount(Static(f"Вы: {m.get('text', '')}", classes="msg-user"))
             else:
-                scroll.mount(Static(MODEL_DISPLAY_NAME, classes="msg-asst-head"))
+                head_label = str(m.get("model") or self.engine.get_display_name(self.cfg))
+                await scroll.mount(Static(head_label, classes="msg-asst-head"))
                 if m.get("plan") and self.cfg.show_plan:
-                    scroll.mount(Static(f"ПЛАН\n{m['plan']}", classes="msg-plan"))
-                if m.get("answer"):
-                    self._mount_answer(scroll, m["answer"])
+                    await scroll.mount(Static(f"ПЛАН\n{m['plan']}", classes="msg-plan"))
+                ans_text = str(m.get("answer") or "").strip()
+                if not ans_text and m.get("modified_files"):
+                    ans_text = "Изменения: " + ", ".join(f"`{x.get('file', '')}`" for x in m["modified_files"])
+                if ans_text:
+                    for w in self._build_answer_widgets(ans_text):
+                        await scroll.mount(w)
                 meta_parts = []
                 if m.get("elapsed_sec") and self.cfg.show_timing:
                     meta_parts.append(f"Думал {float(m['elapsed_sec']):.1f} сек")
                 if m.get("modified_files"):
                     meta_parts.append("Файлы: " + ", ".join(x.get("file", "") for x in m["modified_files"]))
                 if meta_parts:
-                    scroll.mount(Static(" · ".join(meta_parts), classes="msg-meta"))
+                    await scroll.mount(Static(" · ".join(meta_parts), classes="msg-meta"))
         scroll.scroll_end(animate=False)
         self.query_one("#prompt-input", ChatTextArea).focus()
 
@@ -2131,6 +2148,9 @@ class MimiTUIApp(App):
     async def _continue_swarm_task(self, text: str) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         status_bar = self.query_one("#status-line", Static)
+        if self.active_chat is None:
+            self.active_chat = self.chat_store.create(self.cfg.workspace_path)
+        self.chat_store.append_message(self.active_chat.id, {"role": "user", "text": text, "ts": time.time()})
         self._busy = True
         status_bar.update("Команда работает... /chat — чат · @Агент — пинг · /unswarm — выход · Esc — стоп")
         scroll.mount(Static(f"Вы (команде): {text}", classes="msg-user"))
@@ -2148,8 +2168,22 @@ class MimiTUIApp(App):
 
         try:
             res = await self.swarm_coordinator.run_followup(self.cfg, text, on_event=_on_ev)
+            sw_ans = res.get("answer") or "Команда выполнила запрос."
+            if self.active_chat:
+                self.chat_store.append_message(
+                    self.active_chat.id,
+                    {
+                        "role": "assistant",
+                        "model": f"{self.engine.get_display_name(self.cfg)} · Команда ({len(res['agents'])})",
+                        "plan": "",
+                        "answer": sw_ans,
+                        "modified_files": res.get("modified_files") or [],
+                        "elapsed_sec": res.get("elapsed_sec", 0.0),
+                        "ts": time.time(),
+                    },
+                )
             scroll.mount(Static(f"{self.engine.get_display_name(self.cfg)} · Команда ({len(res['agents'])})", classes="msg-asst-head"))
-            self._mount_answer(scroll, res.get("answer") or "Команда выполнила запрос.")
+            self._mount_answer(scroll, sw_ans)
             meta = []
             if self.cfg.show_timing:
                 meta.append(f"Думали {res.get('elapsed_sec', 0):.1f} сек")
@@ -2400,15 +2434,22 @@ class MimiTUIApp(App):
             scroll.scroll_end(animate=False)
             raise
         finally:
-            if self.active_chat and recorded_answer:
+            if self.active_chat and (recorded_answer or seen_plans or recorded_modified):
+                fallback_ans = recorded_answer
+                if not fallback_ans:
+                    if recorded_modified:
+                        fallback_ans = "Изменения записаны: " + ", ".join(f"`{m.get('file', '')}`" for m in recorded_modified)
+                    else:
+                        fallback_ans = "Остановлено пользователем."
                 self.chat_store.append_message(
                     self.active_chat.id,
                     {
                         "role": "assistant",
+                        "model": active_label,
                         "plan": seen_plans[-1] if seen_plans else "",
-                        "answer": recorded_answer,
+                        "answer": fallback_ans,
                         "modified_files": recorded_modified,
-                        "elapsed_sec": recorded_elapsed,
+                        "elapsed_sec": recorded_elapsed or round(time.perf_counter() - t0, 2),
                         "ts": time.time(),
                     },
                 )
@@ -2423,6 +2464,9 @@ class MimiTUIApp(App):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         status_bar = self.query_one("#status-line", Static)
         task = sw_cfg["task"]
+        if self.active_chat is None:
+            self.active_chat = self.chat_store.create(self.cfg.workspace_path)
+        self.chat_store.append_message(self.active_chat.id, {"role": "user", "text": f"/swarm {task}", "ts": time.time()})
         self._busy = True
         status_bar.update("Рой работает... /chat — чат  ·  Esc — остановить")
         scroll.mount(Static(f"Вы (/swarm): {task}", classes="msg-user"))
@@ -2454,8 +2498,22 @@ class MimiTUIApp(App):
                 manual_roles=sw_cfg["manual_roles"],
                 on_event=_on_ev,
             )
-            scroll.mount(Static(f"{MODEL_DISPLAY_NAME} · Команда ({len(res['agents'])})", classes="msg-asst-head"))
-            self._mount_answer(scroll, res.get("answer") or "Команда завершила работу.")
+            sw_ans = res.get("answer") or "Команда завершила работу."
+            if self.active_chat:
+                self.chat_store.append_message(
+                    self.active_chat.id,
+                    {
+                        "role": "assistant",
+                        "model": f"{self.engine.get_display_name(self.cfg)} · Команда ({len(res['agents'])})",
+                        "plan": "",
+                        "answer": sw_ans,
+                        "modified_files": res.get("modified_files") or [],
+                        "elapsed_sec": res.get("elapsed_sec", 0.0),
+                        "ts": time.time(),
+                    },
+                )
+            scroll.mount(Static(f"{self.engine.get_display_name(self.cfg)} · Команда ({len(res['agents'])})", classes="msg-asst-head"))
+            self._mount_answer(scroll, sw_ans)
             meta = []
             if self.cfg.show_timing:
                 meta.append(f"Думали {res.get('elapsed_sec', 0):.1f} сек")
