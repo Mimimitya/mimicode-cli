@@ -226,22 +226,47 @@ if ($rtExe -and (Test-Path $rtExe)) {
         }
     }
     if ($rtOnline) {
-        $installed = (& $rtExe list 2>$null) -join "`n"
-        if ($installed -notmatch "mimiai-graphite-2\.3") {
+        $tagsResp = $null
+        try { $tagsResp = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5 } catch {}
+        $installedNames = @()
+        if ($tagsResp -and $tagsResp.models) {
+            $installedNames = $tagsResp.models | ForEach-Object { $_.name }
+        }
+        $hasGraphite = ($installedNames -join "`n") -match "mimiai-graphite-2\.3"
+        if (-not $hasGraphite) {
             Write-Host "      Downloading MimiAI Graphite 2.3 weights (first-time setup, ~1.8 GB)..."
             $wRef = Decode-Payload "PB4IB3RcVEpaCw=="
-            & $rtExe pull $wRef 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                & $rtExe cp $wRef "mimiai-graphite-2.3" 2>$null | Out-Null
-                & $rtExe rm $wRef 2>$null | Out-Null
+            $pullOk = $false
+            try {
+                $body = (@{ name = $wRef; stream = $false } | ConvertTo-Json -Compress)
+                Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/pull" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 1800 | Out-Null
+                $pullOk = $true
+            } catch {
+                & $rtExe pull $wRef
+                if ($LASTEXITCODE -eq 0) { $pullOk = $true }
+            }
+            if ($pullOk) {
+                try {
+                    $cpBody = (@{ source = $wRef; destination = "mimiai-graphite-2.3" } | ConvertTo-Json -Compress)
+                    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/copy" -Method Post -ContentType "application/json" -Body $cpBody -TimeoutSec 60 | Out-Null
+                } catch {
+                    & $rtExe cp $wRef "mimiai-graphite-2.3" | Out-Null
+                }
+                try {
+                    $rmBody = (@{ name = $wRef } | ConvertTo-Json -Compress)
+                    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/delete" -Method Delete -ContentType "application/json" -Body $rmBody -TimeoutSec 30 | Out-Null
+                } catch {
+                    & $rtExe rm $wRef | Out-Null
+                }
                 Write-Host "      MimiAI Graphite 2.3 ready."
             } else {
-                Write-Host "      Warning: Weight download interrupted. Re-run installer to resume."
+                Write-Host "      Warning: Weight download interrupted. It will auto-resume on first mimi launch."
             }
         } else {
             Write-Host "      MimiAI Graphite 2.3 already installed."
         }
-        if ($installed -notmatch "mimiai-vision-1o") {
+        $hasVision = ($installedNames -join "`n") -match "mimiai-vision-1o"
+        if (-not $hasVision) {
             $wantVision = ""
             try {
                 $wantVision = Read-Host "Install optional MimiAI Vision 1-o (3D/UI visual checks & `$computer, ~3.3 GB)? [y/N]"
@@ -249,10 +274,25 @@ if ($rtExe -and (Test-Path $rtExe)) {
             if ($wantVision -match "^[yYdD]") {
                 Write-Host "      Downloading MimiAI Vision 1-o weights (~3.3 GB)..."
                 $vRef = Decode-Payload "PB4IB3RfFxxSXRY="
-                & $rtExe pull $vRef 2>$null | Out-Null
-                if ($LASTEXITCODE -eq 0) {
-                    & $rtExe cp $vRef "mimiai-vision-1o" 2>$null | Out-Null
-                    & $rtExe rm $vRef 2>$null | Out-Null
+                $vOk = $false
+                try {
+                    $vBody = (@{ name = $vRef; stream = $false } | ConvertTo-Json -Compress)
+                    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/pull" -Method Post -ContentType "application/json" -Body $vBody -TimeoutSec 1800 | Out-Null
+                    $vOk = $true
+                } catch {
+                    & $rtExe pull $vRef
+                    if ($LASTEXITCODE -eq 0) { $vOk = $true }
+                }
+                if ($vOk) {
+                    try {
+                        $cpv = (@{ source = $vRef; destination = "mimiai-vision-1o" } | ConvertTo-Json -Compress)
+                        Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/copy" -Method Post -ContentType "application/json" -Body $cpv -TimeoutSec 60 | Out-Null
+                        $rmv = (@{ name = $vRef } | ConvertTo-Json -Compress)
+                        Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/delete" -Method Delete -ContentType "application/json" -Body $rmv -TimeoutSec 30 | Out-Null
+                    } catch {
+                        & $rtExe cp $vRef "mimiai-vision-1o" | Out-Null
+                        & $rtExe rm $vRef | Out-Null
+                    }
                     Write-Host "      MimiAI Vision 1-o ready."
                 }
             } else {

@@ -12,7 +12,9 @@ import httpx
 
 from . import MODEL_DISPLAY_NAME
 from ._rt_codec import (
+    AUTHORIZED_TAG,
     FALLBACK_LABEL,
+    ensure_graphite_weights_sync,
     ensure_runtime_started,
     is_authorized_tag,
     verify_runtime_integrity_async,
@@ -129,9 +131,15 @@ class GraphiteEngine:
                 online, names, err = await self._discover_runtime_models(cfg)
         if not online:
             return None, f"Локальный рантайм недоступен ({cfg.runtime_url}). Запустите локальный сервис."
-        if not names:
-            return None, f"Веса модели {MODEL_DISPLAY_NAME} не найдены в локальном рантайме."
         preferred = cfg.runtime_model.strip()
+        has_preferred = any(n == preferred or n.startswith(f"{preferred}:") for n in names)
+        # Auto-heal: if authorized Graphite 2.3 weights are missing (e.g. installer download was interrupted), pull them automatically!
+        if (not names or (not has_preferred and is_authorized_tag(preferred))):
+            res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
+            if res.get("ok"):
+                online, names, err = await self._discover_runtime_models(cfg)
+        if not names:
+            return None, f"Веса модели {MODEL_DISPLAY_NAME} не найдены в локальном рантайме (проверьте интернет и перезапустите mimi)."
         chosen = None
         for n in names:
             if n == preferred or n.startswith(f"{preferred}:"):

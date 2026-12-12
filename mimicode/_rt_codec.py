@@ -47,19 +47,48 @@ def install_vision_weights_sync(runtime_url: str) -> Dict[str, Any]:
     """Downloads authorized MimiAI Vision 1-o weights under alias mimiai-vision-1o without leaking internal refs."""
     if not ensure_runtime_started(runtime_url):
         return {"ok": False, "error": "Локальный рантайм недоступен. Установите его или перезапустите mimi."}
-    rt = find_runtime_binary()
-    if not rt:
-        return {"ok": False, "error": "Бинарник локального рантайма не найден."}
-    ref = authorized_vision_ref()
+    return _pull_and_alias_http(runtime_url, authorized_vision_ref(), VISION_TAG, VISION_DISPLAY_NAME)
+
+
+def _pull_and_alias_http(runtime_url: str, ref: str, alias: str, display_name: str) -> Dict[str, Any]:
+    """Pulls authorized weights directly via local runtime HTTP API (/api/pull -> /api/copy -> /api/delete)."""
+    base = runtime_url.rstrip("/")
     try:
-        p1 = subprocess.run([str(rt), "pull", ref], capture_output=True, text=True, timeout=1800, check=False)
-        if p1.returncode != 0:
-            return {"ok": False, "error": f"Не удалось загрузить веса {VISION_DISPLAY_NAME}."}
-        subprocess.run([str(rt), "cp", ref, VISION_TAG], capture_output=True, text=True, timeout=60, check=False)
-        subprocess.run([str(rt), "rm", ref], capture_output=True, text=True, timeout=60, check=False)
-        return {"ok": True, "tag": VISION_TAG, "name": VISION_DISPLAY_NAME}
+        with httpx.Client(timeout=httpx.Timeout(1800.0, connect=10.0)) as client:
+            r_pull = client.post(f"{base}/api/pull", json={"name": ref, "stream": False})
+            if r_pull.status_code >= 400:
+                return {"ok": False, "error": f"Не удалось загрузить веса {display_name} (HTTP {r_pull.status_code})."}
+            r_copy = client.post(f"{base}/api/copy", json={"source": ref, "destination": alias})
+            if r_copy.status_code >= 400:
+                # Fallback to CLI binary if /api/copy is unavailable
+                rt = find_runtime_binary()
+                if rt:
+                    subprocess.run([str(rt), "cp", ref, alias], capture_output=True, timeout=60, check=False)
+            try:
+                client.request("DELETE", f"{base}/api/delete", json={"name": ref}, timeout=15.0)
+            except Exception:
+                pass
+            return {"ok": True, "tag": alias, "name": display_name}
     except Exception as exc:
-        return {"ok": False, "error": f"Ошибка установки {VISION_DISPLAY_NAME}: {exc}"}
+        # Fallback to CLI binary
+        rt = find_runtime_binary()
+        if rt:
+            try:
+                p1 = subprocess.run([str(rt), "pull", ref], capture_output=True, text=True, timeout=1800, check=False)
+                if p1.returncode == 0:
+                    subprocess.run([str(rt), "cp", ref, alias], capture_output=True, text=True, timeout=60, check=False)
+                    subprocess.run([str(rt), "rm", ref], capture_output=True, text=True, timeout=60, check=False)
+                    return {"ok": True, "tag": alias, "name": display_name}
+            except Exception:
+                pass
+        return {"ok": False, "error": f"Ошибка загрузки {display_name}: {exc}"}
+
+
+def ensure_graphite_weights_sync(runtime_url: str) -> Dict[str, Any]:
+    """Auto-downloads MimiAI Graphite 2.3 weights if missing in the local runtime."""
+    if not ensure_runtime_started(runtime_url):
+        return {"ok": False, "error": "Локальный рантайм недоступен."}
+    return _pull_and_alias_http(runtime_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3")
 
 
 def find_runtime_binary() -> Optional[Path]:
