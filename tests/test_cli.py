@@ -28,6 +28,7 @@ def test_nda_no_vendor_leaks() -> None:
     ]
     for path in files_to_scan:
         content = path.read_text(encoding="utf-8").lower()
+        assert len(content.strip()) > 20, f"File unexpectedly empty: {path}"
         for word in forbidden:
             assert word not in content, f"NDA leak '{word}' found in {path}"
 
