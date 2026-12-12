@@ -130,16 +130,16 @@ class GraphiteEngine:
             if started:
                 online, names, err = await self._discover_runtime_models(cfg)
         if not online:
-            return None, f"Локальный рантайм недоступен ({cfg.runtime_url}). Запустите локальный сервис."
+            return None, f"Локальный движок {MODEL_DISPLAY_NAME} не запущен ({cfg.runtime_url}). Выполните /update для автоматической установки."
         preferred = cfg.runtime_model.strip()
         has_preferred = any(n == preferred or n.startswith(f"{preferred}:") for n in names)
-        # Auto-heal: if authorized Graphite 2.3 weights are missing (e.g. installer download was interrupted), pull them automatically!
+        # Auto-heal: if authorized Graphite 2.3 weights are missing locally, install them automatically (then 100% offline!)
         if (not names or (not has_preferred and is_authorized_tag(preferred))):
             res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
             if res.get("ok"):
                 online, names, err = await self._discover_runtime_models(cfg)
         if not names:
-            return None, f"Веса модели {MODEL_DISPLAY_NAME} не найдены в локальном рантайме (проверьте интернет и перезапустите mimi)."
+            return None, f"Встроенная модель {MODEL_DISPLAY_NAME} ещё не установлена локально. Выполните /update для её установки."
         chosen = None
         for n in names:
             if n == preferred or n.startswith(f"{preferred}:"):

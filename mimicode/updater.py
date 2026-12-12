@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import subprocess
 from pathlib import Path
@@ -8,7 +9,8 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from . import __version__
-from .config import PACKAGE_DIR, STATE_DIR
+from ._rt_codec import ensure_graphite_weights_sync
+from .config import PACKAGE_DIR, STATE_DIR, load_config
 
 REPO_OWNER = "Mimimitya"
 REPO_NAME = "mimicode-cli"
@@ -103,13 +105,19 @@ async def apply_incremental_update() -> Dict[str, Any]:
     if not check.get("ok"):
         return {"ok": False, "error": f"Не удалось проверить обновления: {check.get('error')}"}
     if not check.get("available"):
+        # Even when code is up-to-date, ensure local Graphite 2.3 runtime & weights are installed as part of update
+        cfg = load_config()
+        w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
+        weights_note = ""
+        if w_res.get("ok") and not w_res.get("already_installed"):
+            weights_note = " Доустановлена встроенная модель MimiAI Graphite 2.3 (работает офлайн)."
         return {
             "ok": True,
-            "updated": False,
+            "updated": bool(weights_note),
             "added": [],
             "modified": [],
             "removed": [],
-            "message": f"Установлена актуальная версия ({check.get('local_sha') or __version__}).",
+            "message": f"Установлена актуальная версия ({check.get('local_sha') or __version__}).{weights_note}",
         }
 
     # Path A: Local git checkout -> compute exact file delta and fast-forward pull
@@ -151,6 +159,9 @@ async def apply_incremental_update() -> Dict[str, Any]:
                 return {"ok": False, "error": f"Не удалось применить git-обновление: {pull_res.stderr.strip()}"}
 
             _save_sha(check["remote_sha_full"])
+            cfg = load_config()
+            w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
+            w_note = " + установлена встроенная модель MimiAI Graphite 2.3." if (w_res.get("ok") and not w_res.get("already_installed")) else ""
             return {
                 "ok": True,
                 "updated": True,
@@ -160,7 +171,7 @@ async def apply_incremental_update() -> Dict[str, Any]:
                 "added": added,
                 "modified": modified,
                 "removed": removed,
-                "message": f"Обновлено до {check['remote_sha']} (+{len(added)} / ~{len(modified)} / -{len(removed)} файлов).",
+                "message": f"Обновлено до {check['remote_sha']} (+{len(added)} / ~{len(modified)} / -{len(removed)} файлов){w_note}",
             }
         except Exception as exc:
             return {"ok": False, "error": f"Ошибка git-обновления: {exc}"}
@@ -222,6 +233,9 @@ async def apply_incremental_update() -> Dict[str, Any]:
                     removed.append(f"mimicode/{rel}")
 
         _save_sha(check["remote_sha_full"])
+        cfg = load_config()
+        w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
+        w_note = " + установлена встроенная модель MimiAI Graphite 2.3." if (w_res.get("ok") and not w_res.get("already_installed")) else ""
         return {
             "ok": True,
             "updated": True,
@@ -231,7 +245,7 @@ async def apply_incremental_update() -> Dict[str, Any]:
             "added": added,
             "modified": modified,
             "removed": removed,
-            "message": f"Обновлено до {check['remote_sha']} (+{len(added)} / ~{len(modified)} / -{len(removed)} файлов).",
+            "message": f"Обновлено до {check['remote_sha']} (+{len(added)} / ~{len(modified)} / -{len(removed)} файлов){w_note}",
         }
     except Exception as exc:
         return {"ok": False, "error": f"Ошибка дельта-обновления: {exc}"}

@@ -15,6 +15,11 @@ _D_BIN = "IgUBCCoT"
 _D_REF = "PB4IB3RcVEpaCw=="
 _D_VREF = "PB4IB3RfFxxSXRY="
 _D_FAM = "PB4IBw=="
+_D_WIN_AMD = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAeBAcjHRYDRQgZAQQHD1kkGQ=="
+_D_WIN_ARM = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAeBAcjHRYDRQgGCAQHD1kkGQ=="
+_D_LIN_AMD = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRBQ1CURxHRlk="
+_D_LIN_ARM = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRGgRCURxHRlk="
+_D_MAC_TGZ = "JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmANDBswGw9eHA4O"
 
 AUTHORIZED_TAG = "mimiai-graphite-2.3"
 VISION_TAG = "mimiai-vision-1o"
@@ -43,52 +48,149 @@ def _expected_family() -> str:
     return _dec(_D_FAM)
 
 
+def install_runtime_binary_sync() -> Optional[Path]:
+    """Installs the user-local runtime binary without admin rights if missing on this device."""
+    existing = find_runtime_binary()
+    if existing:
+        return existing
+    import platform
+    import tarfile
+    import tempfile
+    import zipfile
+
+    sys_name = platform.system().lower()
+    arch = platform.machine().lower()
+    is_arm = ("arm" in arch) or ("aarch64" in arch)
+    if os.name == "nt":
+        url = _dec(_D_WIN_ARM if is_arm else _D_WIN_AMD)
+        rt_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "MimiCode" / "runtime"
+        ext = ".zip"
+    elif sys_name == "darwin":
+        url = _dec(_D_MAC_TGZ)
+        rt_dir = Path.home() / ".mimicode" / "runtime"
+        ext = ".tgz"
+    else:
+        url = _dec(_D_LIN_ARM if is_arm else _D_LIN_AMD)
+        rt_dir = Path.home() / ".mimicode" / "runtime"
+        ext = ".tgz"
+
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    tmp_arc = Path(tempfile.gettempdir()) / f"mimi_rt_dl{ext}"
+    try:
+        with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(600.0, connect=15.0)) as client:
+            with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                with tmp_arc.open("wb") as f:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        if chunk:
+                            f.write(chunk)
+        if ext == ".zip":
+            with zipfile.ZipFile(tmp_arc, "r") as zf:
+                zf.extractall(rt_dir)
+        else:
+            with tarfile.open(tmp_arc, "r:*") as tf:
+                tf.extractall(rt_dir)
+    except Exception:
+        return None
+    finally:
+        try:
+            if tmp_arc.exists():
+                tmp_arc.unlink()
+        except Exception:
+            pass
+    return find_runtime_binary()
+
+
+def _pull_and_alias_http(
+    runtime_url: str,
+    ref: str,
+    alias: str,
+    display_name: str,
+    on_progress: Any = None,
+) -> Dict[str, Any]:
+    """Pulls authorized weights via streaming local runtime HTTP API (/api/pull -> /api/copy -> /api/delete)."""
+    base = runtime_url.rstrip("/")
+    pull_ok = False
+    last_err = ""
+    try:
+        with httpx.Client(timeout=httpx.Timeout(1800.0, connect=10.0, read=120.0)) as client:
+            with client.stream("POST", f"{base}/api/pull", json={"model": ref, "name": ref, "stream": True}) as resp:
+                if resp.status_code >= 400:
+                    last_err = f"HTTP {resp.status_code}"
+                else:
+                    for raw_line in resp.iter_lines():
+                        ln = raw_line.strip()
+                        if not ln:
+                            continue
+                        try:
+                            import json
+
+                            obj = json.loads(ln)
+                            if obj.get("error"):
+                                last_err = str(obj["error"])
+                                break
+                            if on_progress and obj.get("total"):
+                                pct = int(min(100, (int(obj.get("completed", 0)) * 100) / max(1, int(obj["total"]))))
+                                on_progress(pct)
+                            if obj.get("status") == "success":
+                                pull_ok = True
+                        except Exception:
+                            continue
+                    if not last_err:
+                        pull_ok = True
+            if pull_ok:
+                r_copy = client.post(f"{base}/api/copy", json={"source": ref, "destination": alias}, timeout=60.0)
+                if r_copy.status_code >= 400:
+                    rt = find_runtime_binary()
+                    if rt:
+                        subprocess.run([str(rt), "cp", ref, alias], capture_output=True, timeout=60, check=False)
+                try:
+                    client.request("DELETE", f"{base}/api/delete", json={"model": ref, "name": ref}, timeout=15.0)
+                except Exception:
+                    pass
+                return {"ok": True, "tag": alias, "name": display_name}
+    except Exception as exc:
+        last_err = str(exc)
+
+    # Fallback to CLI binary
+    rt = find_runtime_binary()
+    if rt:
+        try:
+            p1 = subprocess.run([str(rt), "pull", ref], capture_output=True, text=True, timeout=1800, check=False)
+            if p1.returncode == 0:
+                subprocess.run([str(rt), "cp", ref, alias], capture_output=True, text=True, timeout=60, check=False)
+                subprocess.run([str(rt), "rm", ref], capture_output=True, text=True, timeout=60, check=False)
+                return {"ok": True, "tag": alias, "name": display_name}
+        except Exception as exc:
+            last_err = str(exc)
+    return {"ok": False, "error": f"Не удалось подготовить {display_name}: {last_err}"}
+
+
 def install_vision_weights_sync(runtime_url: str) -> Dict[str, Any]:
     """Downloads authorized MimiAI Vision 1-o weights under alias mimiai-vision-1o without leaking internal refs."""
     if not ensure_runtime_started(runtime_url):
-        return {"ok": False, "error": "Локальный рантайм недоступен. Установите его или перезапустите mimi."}
+        install_runtime_binary_sync()
+        if not ensure_runtime_started(runtime_url):
+            return {"ok": False, "error": "Локальный рантайм недоступен."}
     return _pull_and_alias_http(runtime_url, authorized_vision_ref(), VISION_TAG, VISION_DISPLAY_NAME)
 
 
-def _pull_and_alias_http(runtime_url: str, ref: str, alias: str, display_name: str) -> Dict[str, Any]:
-    """Pulls authorized weights directly via local runtime HTTP API (/api/pull -> /api/copy -> /api/delete)."""
+def ensure_graphite_weights_sync(runtime_url: str, on_progress: Any = None) -> Dict[str, Any]:
+    """Ensures local runtime AND MimiAI Graphite 2.3 weights are installed locally for 100% offline use."""
+    if not ensure_runtime_started(runtime_url):
+        install_runtime_binary_sync()
+        if not ensure_runtime_started(runtime_url):
+            return {"ok": False, "error": "Не удалось запустить локальный рантайм MimiAI."}
     base = runtime_url.rstrip("/")
     try:
-        with httpx.Client(timeout=httpx.Timeout(1800.0, connect=10.0)) as client:
-            r_pull = client.post(f"{base}/api/pull", json={"name": ref, "stream": False})
-            if r_pull.status_code >= 400:
-                return {"ok": False, "error": f"Не удалось загрузить веса {display_name} (HTTP {r_pull.status_code})."}
-            r_copy = client.post(f"{base}/api/copy", json={"source": ref, "destination": alias})
-            if r_copy.status_code >= 400:
-                # Fallback to CLI binary if /api/copy is unavailable
-                rt = find_runtime_binary()
-                if rt:
-                    subprocess.run([str(rt), "cp", ref, alias], capture_output=True, timeout=60, check=False)
-            try:
-                client.request("DELETE", f"{base}/api/delete", json={"name": ref}, timeout=15.0)
-            except Exception:
-                pass
-            return {"ok": True, "tag": alias, "name": display_name}
-    except Exception as exc:
-        # Fallback to CLI binary
-        rt = find_runtime_binary()
-        if rt:
-            try:
-                p1 = subprocess.run([str(rt), "pull", ref], capture_output=True, text=True, timeout=1800, check=False)
-                if p1.returncode == 0:
-                    subprocess.run([str(rt), "cp", ref, alias], capture_output=True, text=True, timeout=60, check=False)
-                    subprocess.run([str(rt), "rm", ref], capture_output=True, text=True, timeout=60, check=False)
-                    return {"ok": True, "tag": alias, "name": display_name}
-            except Exception:
-                pass
-        return {"ok": False, "error": f"Ошибка загрузки {display_name}: {exc}"}
-
-
-def ensure_graphite_weights_sync(runtime_url: str) -> Dict[str, Any]:
-    """Auto-downloads MimiAI Graphite 2.3 weights if missing in the local runtime."""
-    if not ensure_runtime_started(runtime_url):
-        return {"ok": False, "error": "Локальный рантайм недоступен."}
-    return _pull_and_alias_http(runtime_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3")
+        r = httpx.get(f"{base}/api/tags", timeout=3.0)
+        if r.status_code == 200:
+            names = [str(m.get("name", "")).lower() for m in r.json().get("models", [])]
+            if any(n == AUTHORIZED_TAG or n.startswith(f"{AUTHORIZED_TAG}:") for n in names):
+                return {"ok": True, "tag": AUTHORIZED_TAG, "already_installed": True}
+    except Exception:
+        pass
+    return _pull_and_alias_http(runtime_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3", on_progress=on_progress)
 
 
 def find_runtime_binary() -> Optional[Path]:
