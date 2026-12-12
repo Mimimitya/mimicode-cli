@@ -2224,9 +2224,20 @@ class MimiTUIApp(App):
             self.push_screen(SwarmChatModal(self.swarm_board))
             return
         if cmd == "/update":
-            scroll.mount(Static("Проверка и дельта-обновление MimiCode CLI...", classes="msg-sys"))
+            scroll.mount(Static("Проверка обновлений и встроенной модели MimiAI Graphite 2.3...", classes="msg-sys"))
             scroll.scroll_end(animate=False)
-            res = await apply_incremental_update()
+            sb = self.query_one("#status-line", Static)
+
+            def _on_upd_status(msg: str) -> None:
+                try:
+                    self.call_from_thread(sb.update, msg)
+                except Exception:
+                    pass
+
+            try:
+                res = await apply_incremental_update(on_status=_on_upd_status)
+            finally:
+                sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
             if res.get("ok"):
                 lines = [str(res.get("message"))]
                 if res.get("added"):

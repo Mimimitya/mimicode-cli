@@ -23,8 +23,15 @@ function Decode-Payload([string]$b64) {
 }
 
 function Download-Safe([string]$url, [string]$dest) {
+    $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curlExe) {
+        try {
+            & $curlExe.Source -fL --retry 3 --progress-bar -o $dest $url
+            if (($LASTEXITCODE -eq 0) -and (Test-Path $dest) -and ((Get-Item $dest).Length -gt 0)) { return $true }
+        } catch {}
+    }
     try {
-        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 300
+        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 1800
         if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 0)) { return $true }
     } catch {}
     try {
@@ -32,13 +39,6 @@ function Download-Safe([string]$url, [string]$dest) {
         $wc.DownloadFile($url, $dest)
         if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 0)) { return $true }
     } catch {}
-    $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curlExe) {
-        try {
-            & $curlExe.Source -L -s -o $dest $url 2>$null
-            if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 0)) { return $true }
-        } catch {}
-    }
     return $false
 }
 
@@ -192,11 +192,21 @@ if (-not $rtExe) {
     }
     $rtArchive = Join-Path $env:TEMP "mimi_rt_pkg.zip"
     if (Download-Safe $rtUrl $rtArchive) {
-        try {
-            Expand-Archive -Path $rtArchive -DestinationPath $rtDir -Force
-        } catch {
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [System.IO.Compression.ZipFile]::ExtractToDirectory($rtArchive, $rtDir)
+        Write-Host "      Extracting MimiAI local runtime..."
+        $extracted = $false
+        $tarExe = Get-Command tar.exe -ErrorAction SilentlyContinue
+        if ($tarExe) {
+            & $tarExe.Source -xf $rtArchive -C $rtDir 2>$null
+            if ($LASTEXITCODE -eq 0) { $extracted = $true }
+        }
+        if (-not $extracted) {
+            try {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                [System.IO.Compression.ZipFile]::ExtractToDirectory($rtArchive, $rtDir)
+                $extracted = $true
+            } catch {
+                Expand-Archive -Path $rtArchive -DestinationPath $rtDir -Force
+            }
         }
         Remove-Item $rtArchive -Force -ErrorAction SilentlyContinue
         if (Test-Path (Join-Path $rtDir $rtExeName)) {
@@ -215,8 +225,10 @@ if ($rtExe -and (Test-Path $rtExe)) {
         Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 | Out-Null
         $rtOnline = $true
     } catch {
-        Start-Process -FilePath $rtExe -ArgumentList "serve" -WindowStyle Hidden
-        for ($i = 0; $i -lt 20; $i++) {
+        $rtWorkDir = Split-Path -Parent $rtExe
+        $env:Path = "$rtWorkDir;$env:Path"
+        Start-Process -FilePath $rtExe -ArgumentList "serve" -WorkingDirectory $rtWorkDir -WindowStyle Hidden
+        for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Seconds 1
             try {
                 Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 | Out-Null
@@ -226,44 +238,20 @@ if ($rtExe -and (Test-Path $rtExe)) {
         }
     }
     if ($rtOnline) {
+        Write-Host "      Ensuring MimiAI Graphite 2.3 weights (offline-ready)..."
+        & $targetPy -c "
+from mimicode._rt_codec import ensure_graphite_weights_sync
+res = ensure_graphite_weights_sync('http://127.0.0.1:11434', on_status=lambda s: print('     ', s, flush=True))
+if not res.get('ok'):
+    print('      Warning:', res.get('error'))
+else:
+    print('      MimiAI Graphite 2.3 ready (offline).')
+"
         $tagsResp = $null
         try { $tagsResp = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5 } catch {}
         $installedNames = @()
         if ($tagsResp -and $tagsResp.models) {
             $installedNames = $tagsResp.models | ForEach-Object { $_.name }
-        }
-        $hasGraphite = ($installedNames -join "`n") -match "mimiai-graphite-2\.3"
-        if (-not $hasGraphite) {
-            Write-Host "      Downloading MimiAI Graphite 2.3 weights (first-time setup, ~1.8 GB)..."
-            $wRef = Decode-Payload "PB4IB3RcVEpaCw=="
-            $pullOk = $false
-            try {
-                $body = (@{ name = $wRef; stream = $false } | ConvertTo-Json -Compress)
-                Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/pull" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 1800 | Out-Null
-                $pullOk = $true
-            } catch {
-                & $rtExe pull $wRef
-                if ($LASTEXITCODE -eq 0) { $pullOk = $true }
-            }
-            if ($pullOk) {
-                try {
-                    $cpBody = (@{ source = $wRef; destination = "mimiai-graphite-2.3" } | ConvertTo-Json -Compress)
-                    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/copy" -Method Post -ContentType "application/json" -Body $cpBody -TimeoutSec 60 | Out-Null
-                } catch {
-                    & $rtExe cp $wRef "mimiai-graphite-2.3" | Out-Null
-                }
-                try {
-                    $rmBody = (@{ name = $wRef } | ConvertTo-Json -Compress)
-                    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/delete" -Method Delete -ContentType "application/json" -Body $rmBody -TimeoutSec 30 | Out-Null
-                } catch {
-                    & $rtExe rm $wRef | Out-Null
-                }
-                Write-Host "      MimiAI Graphite 2.3 ready."
-            } else {
-                Write-Host "      Warning: Weight download interrupted. It will auto-resume on first mimi launch."
-            }
-        } else {
-            Write-Host "      MimiAI Graphite 2.3 already installed."
         }
         $hasVision = ($installedNames -join "`n") -match "mimiai-vision-1o"
         if (-not $hasVision) {
@@ -272,35 +260,17 @@ if ($rtExe -and (Test-Path $rtExe)) {
                 $wantVision = Read-Host "Install optional MimiAI Vision 1-o (3D/UI visual checks & `$computer, ~3.3 GB)? [y/N]"
             } catch {}
             if ($wantVision -match "^[yYdD]") {
-                Write-Host "      Downloading MimiAI Vision 1-o weights (~3.3 GB)..."
-                $vRef = Decode-Payload "PB4IB3RfFxxSXRY="
-                $vOk = $false
-                try {
-                    $vBody = (@{ name = $vRef; stream = $false } | ConvertTo-Json -Compress)
-                    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/pull" -Method Post -ContentType "application/json" -Body $vBody -TimeoutSec 1800 | Out-Null
-                    $vOk = $true
-                } catch {
-                    & $rtExe pull $vRef
-                    if ($LASTEXITCODE -eq 0) { $vOk = $true }
-                }
-                if ($vOk) {
-                    try {
-                        $cpv = (@{ source = $vRef; destination = "mimiai-vision-1o" } | ConvertTo-Json -Compress)
-                        Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/copy" -Method Post -ContentType "application/json" -Body $cpv -TimeoutSec 60 | Out-Null
-                        $rmv = (@{ name = $vRef } | ConvertTo-Json -Compress)
-                        Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/delete" -Method Delete -ContentType "application/json" -Body $rmv -TimeoutSec 30 | Out-Null
-                    } catch {
-                        & $rtExe cp $vRef "mimiai-vision-1o" | Out-Null
-                        & $rtExe rm $vRef | Out-Null
-                    }
-                    Write-Host "      MimiAI Vision 1-o ready."
-                }
+                & $targetPy -c "
+from mimicode._rt_codec import install_vision_weights_sync
+res = install_vision_weights_sync('http://127.0.0.1:11434', on_status=lambda s: print('     ', s, flush=True))
+print('      MimiAI Vision 1-o ready.' if res.get('ok') else f'      Warning: {res.get(\"error\")}')
+"
             } else {
                 Write-Host "      Skipped MimiAI Vision 1-o (memory saved; install later via /vision install)."
             }
         }
     } else {
-        Write-Host "      Warning: Local runtime did not start in time. Restart terminal and run: mimi"
+        Write-Host "      Warning: Local runtime did not start in time. Run mimi and /update."
     }
 } else {
     Write-Host "[4/4] Warning: Could not download local runtime automatically. Check internet/firewall."

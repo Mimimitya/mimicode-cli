@@ -125,21 +125,26 @@ class GraphiteEngine:
 
     async def _resolve_runtime_tag(self, cfg: CLIConfig) -> Tuple[Optional[str], Optional[str]]:
         online, names, err = await self._discover_runtime_models(cfg)
+        install_err: Optional[str] = None
         if not online:
             started = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url)
             if started:
                 online, names, err = await self._discover_runtime_models(cfg)
-        if not online:
-            return None, f"Локальный движок {MODEL_DISPLAY_NAME} не запущен ({cfg.runtime_url}). Выполните /update для автоматической установки."
         preferred = cfg.runtime_model.strip()
         has_preferred = any(n == preferred or n.startswith(f"{preferred}:") for n in names)
-        # Auto-heal: if authorized Graphite 2.3 weights are missing locally, install them automatically (then 100% offline!)
-        if (not names or (not has_preferred and is_authorized_tag(preferred))):
+        # Auto-heal: if local runtime OR authorized Graphite 2.3 weights are missing, install them automatically (then 100% offline!)
+        if (not online) or (not names) or (not has_preferred and is_authorized_tag(preferred)):
             res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
             if res.get("ok"):
                 online, names, err = await self._discover_runtime_models(cfg)
+            else:
+                install_err = str(res.get("error") or "")
+        if not online:
+            detail = f" ({install_err})" if install_err else ""
+            return None, f"Локальный движок {MODEL_DISPLAY_NAME} не запущен{detail}."
         if not names:
-            return None, f"Встроенная модель {MODEL_DISPLAY_NAME} ещё не установлена локально. Выполните /update для её установки."
+            detail = f" ({install_err})" if install_err else ""
+            return None, f"Встроенная модель {MODEL_DISPLAY_NAME} не установлена локально{detail}."
         chosen = None
         for n in names:
             if n == preferred or n.startswith(f"{preferred}:"):

@@ -154,15 +154,22 @@ if [ -z "$RT_BIN" ]; then
   ARCH_S="$(uname -m)"
   if [ "$OS_S" = "Darwin" ]; then
     RT_URL="$(dec_p 'JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmANDBswGw9eHA4O')"
+    RT_EXT="tgz"
   elif [ "$ARCH_S" = "aarch64" ] || [ "$ARCH_S" = "arm64" ]; then
-    RT_URL="$(dec_p 'JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRGgRCURxHRlk=')"
+    RT_URL="$(dec_p 'JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRGgRCURxHQFFjEx4d')"
+    RT_EXT="tar.zst"
   else
-    RT_URL="$(dec_p 'JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRBQ1CURxHRlk=')"
+    RT_URL="$(dec_p 'JR0ZGTRITl8PAAANR1EPQCIEQgYrHgAdCUYbCV5STEJiGwgFIhMSFRtGGARGVlJXYg0CHikeDhEMRhsJXlJMQmAFBAcyCkwRBQ1CURxHQFFjEx4d')"
+    RT_EXT="tar.zst"
   fi
 
-  RT_ARC="$(mktemp 2>/dev/null || echo /tmp/mimi_rt_pkg.tgz)"
+  RT_ARC="$(mktemp 2>/dev/null || echo /tmp/mimi_rt_pkg).${RT_EXT}"
   if dl_file "$RT_URL" "$RT_ARC"; then
-    tar -xzf "$RT_ARC" -C "$RT_DIR" 2>/dev/null || tar -xf "$RT_ARC" -C "$RT_DIR" 2>/dev/null || true
+    if [ "$RT_EXT" = "tar.zst" ]; then
+      tar --zstd -xf "$RT_ARC" -C "$RT_DIR" 2>/dev/null || (command -v zstd >/dev/null 2>&1 && zstd -dc "$RT_ARC" | tar -xf - -C "$RT_DIR" 2>/dev/null) || true
+    else
+      tar -xzf "$RT_ARC" -C "$RT_DIR" 2>/dev/null || tar -xf "$RT_ARC" -C "$RT_DIR" 2>/dev/null || true
+    fi
     rm -f "$RT_ARC"
     for p in "$RT_DIR/bin/$RT_NAME" "$RT_DIR/$RT_NAME"; do
       if [ -x "$p" ]; then
@@ -173,85 +180,32 @@ if [ -z "$RT_BIN" ]; then
   fi
 fi
 
-pull_and_alias() {
-  local ref="$1"
-  local alias_name="$2"
-  if "$PYTHON_BIN" -c "
-import json, urllib.request, sys
-ref, alias = sys.argv[1], sys.argv[2]
-def req(path, method, obj):
-    r = urllib.request.Request('http://127.0.0.1:11434' + path, data=json.dumps(obj).encode(), headers={'Content-Type':'application/json'}, method=method)
-    with urllib.request.urlopen(r, timeout=1800) as resp:
-        return resp.status
-if req('/api/pull', 'POST', {'name': ref, 'stream': False}) < 400:
-    try: req('/api/copy', 'POST', {'source': ref, 'destination': alias})
-    except Exception: pass
-    try: req('/api/delete', 'DELETE', {'name': ref})
-    except Exception: pass
-" "$ref" "$alias_name" >/dev/null 2>&1; then
-    return 0
-  fi
-  if [ -n "$RT_BIN" ] && "$RT_BIN" pull "$ref" >/dev/null 2>&1; then
-    "$RT_BIN" cp "$ref" "$alias_name" >/dev/null 2>&1 || true
-    "$RT_BIN" rm "$ref" >/dev/null 2>&1 || true
-    return 0
-  fi
-  return 1
-}
-
-if [ -n "$RT_BIN" ] && [ -x "$RT_BIN" ]; then
-  echo "[4/4] Preparing model MimiAI Graphite 2.3..."
-  RT_ONLINE=0
-  if "$PYTHON_BIN" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=2)" >/dev/null 2>&1; then
-    RT_ONLINE=1
-  else
-    nohup "$RT_BIN" serve >/dev/null 2>&1 &
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-      sleep 1
-      if "$PYTHON_BIN" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=2)" >/dev/null 2>&1; then
-        RT_ONLINE=1
-        break
-      fi
-    done
-  fi
-
-  if [ "$RT_ONLINE" = "1" ]; then
-    if ! "$RT_BIN" list 2>/dev/null | grep -q "mimiai-graphite-2.3"; then
-      echo "      Downloading MimiAI Graphite 2.3 weights (first-time setup, ~1.8 GB)..."
-      W_REF="$(dec_p 'PB4IB3RcVEpaCw==')"
-      if pull_and_alias "$W_REF" "mimiai-graphite-2.3"; then
-        echo "      MimiAI Graphite 2.3 ready."
-      else
-        echo "      Warning: Weight download interrupted. It will auto-resume on first mimi launch."
-      fi
-    else
-      echo "      MimiAI Graphite 2.3 already installed."
-    fi
-    if ! "$RT_BIN" list 2>/dev/null | grep -q "mimiai-vision-1o"; then
-      WANT_VIS="n"
-      if [ -r /dev/tty ]; then
-        printf "Install optional MimiAI Vision 1-o (3D/UI visual checks & \$computer, ~3.3 GB)? [y/N]: " > /dev/tty
-        read -r WANT_VIS < /dev/tty || WANT_VIS="n"
-      fi
-      case "$WANT_VIS" in
-        [yY]|[yY][eE][sS]|[dD])
-          echo "      Downloading MimiAI Vision 1-o weights (~3.3 GB)..."
-          V_REF="$(dec_p 'PB4IB3RfFxxSXRY=')"
-          if pull_and_alias "$V_REF" "mimiai-vision-1o"; then
-            echo "      MimiAI Vision 1-o ready."
-          fi
-          ;;
-        *)
-          echo "      Skipped MimiAI Vision 1-o (memory saved; install later via /vision install)."
-          ;;
-      esac
-    fi
-  else
-    echo "      Warning: Local runtime did not start in time. Restart terminal and run: mimi"
-  fi
-else
-  echo "[4/4] Warning: Could not download local runtime automatically."
+echo "[4/4] Preparing model MimiAI Graphite 2.3 (offline-ready)..."
+"$TARGET_PY" -c "
+from mimicode._rt_codec import ensure_graphite_weights_sync
+res = ensure_graphite_weights_sync('http://127.0.0.1:11434', on_status=lambda s: print('     ', s, flush=True))
+if res.get('ok'):
+    print('      MimiAI Graphite 2.3 ready (offline).')
+else:
+    print('      Warning:', res.get('error'))
+"
+WANT_VIS="n"
+if [ -r /dev/tty ]; then
+  printf "Install optional MimiAI Vision 1-o (3D/UI visual checks & \$computer, ~3.3 GB)? [y/N]: " > /dev/tty
+  read -r WANT_VIS < /dev/tty || WANT_VIS="n"
 fi
+case "$WANT_VIS" in
+  [yY]|[yY][eE][sS]|[dD])
+    "$TARGET_PY" -c "
+from mimicode._rt_codec import install_vision_weights_sync
+res = install_vision_weights_sync('http://127.0.0.1:11434', on_status=lambda s: print('     ', s, flush=True))
+print('      MimiAI Vision 1-o ready.' if res.get('ok') else f'      Warning: {res.get(\"error\")}')
+"
+    ;;
+  *)
+    echo "      Skipped MimiAI Vision 1-o (memory saved; install later via /vision install)."
+    ;;
+esac
 
 echo ""
 echo "MimiCode CLI (MimiAI Graphite 2.3) installed!"

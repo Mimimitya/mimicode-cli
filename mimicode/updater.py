@@ -96,24 +96,31 @@ def _git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(header + data).hexdigest()
 
 
-async def apply_incremental_update() -> Dict[str, Any]:
+async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
     """
     Performs a true incremental delta update (adds new files, updates modified files,
-    removes deleted files — NEVER a full reinstall).
+    removes deleted files — NEVER a full reinstall) and ensures MimiAI Graphite 2.3
+    runtime + weights are installed locally for offline execution.
     """
     check = await check_for_updates(timeout=8.0)
     if not check.get("ok"):
         return {"ok": False, "error": f"Не удалось проверить обновления: {check.get('error')}"}
     if not check.get("available"):
-        # Even when code is up-to-date, ensure local Graphite 2.3 runtime & weights are installed as part of update
         cfg = load_config()
-        w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
-        weights_note = ""
-        if w_res.get("ok") and not w_res.get("already_installed"):
-            weights_note = " Доустановлена встроенная модель MimiAI Graphite 2.3 (работает офлайн)."
+        w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url, on_status)
+        if not w_res.get("ok"):
+            return {
+                "ok": False,
+                "error": f"Код актуален ({check.get('local_sha') or __version__}), но встроенная модель не установилась: {w_res.get('error')}",
+            }
+        weights_note = (
+            " Встроенная модель MimiAI Graphite 2.3 установлена и готова к офлайн-работе."
+            if not w_res.get("already_installed")
+            else " Встроенная модель MimiAI Graphite 2.3 на месте (офлайн готова)."
+        )
         return {
             "ok": True,
-            "updated": bool(weights_note),
+            "updated": not bool(w_res.get("already_installed")),
             "added": [],
             "modified": [],
             "removed": [],
@@ -160,8 +167,13 @@ async def apply_incremental_update() -> Dict[str, Any]:
 
             _save_sha(check["remote_sha_full"])
             cfg = load_config()
-            w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
-            w_note = " + установлена встроенная модель MimiAI Graphite 2.3." if (w_res.get("ok") and not w_res.get("already_installed")) else ""
+            w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url, on_status)
+            if not w_res.get("ok"):
+                w_note = f" (Внимание: модель не установилась — {w_res.get('error')})"
+            elif not w_res.get("already_installed"):
+                w_note = " + установлена встроенная модель MimiAI Graphite 2.3 (офлайн готова)."
+            else:
+                w_note = ""
             return {
                 "ok": True,
                 "updated": True,
@@ -234,8 +246,13 @@ async def apply_incremental_update() -> Dict[str, Any]:
 
         _save_sha(check["remote_sha_full"])
         cfg = load_config()
-        w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
-        w_note = " + установлена встроенная модель MimiAI Graphite 2.3." if (w_res.get("ok") and not w_res.get("already_installed")) else ""
+        w_res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url, on_status)
+        if not w_res.get("ok"):
+            w_note = f" (Внимание: модель не установилась — {w_res.get('error')})"
+        elif not w_res.get("already_installed"):
+            w_note = " + установлена встроенная модель MimiAI Graphite 2.3 (офлайн готова)."
+        else:
+            w_note = ""
         return {
             "ok": True,
             "updated": True,
