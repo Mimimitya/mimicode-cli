@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -54,7 +55,58 @@ def _expected_family() -> str:
     return _dec(_D_FAM)
 
 
+def _clean_cli_error(raw: str) -> str:
+    """Strips ANSI escape sequences, braille spinners, and vendor names from runtime stderr."""
+    if not raw:
+        return ""
+    no_ansi = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)
+    no_ansi = re.sub(r"[\r\x08]", "\n", no_ansi)
+    lines = [ln.strip() for ln in no_ansi.splitlines() if ln.strip()]
+    # Prefer the actual Error line at the end rather than spinner progress lines at the start
+    err_lines = [ln for ln in lines if "error" in ln.lower() or "newer" in ln.lower() or "fail" in ln.lower()]
+    picked = err_lines[-1] if err_lines else (lines[-1] if lines else "")
+    # Redact any vendor/runtime words for strict NDA
+    for bad in (_dec(_D_BIN), _dec(_D_FAM), _dec(_D_REF), _dec(_D_VREF)):
+        picked = re.sub(re.escape(bad), "MimiAI Runtime", picked, flags=re.IGNORECASE)
+    return picked[:220]
+
+
+def _get_runtime_version(runtime_url: str) -> Tuple[int, int, int]:
+    base = runtime_url.rstrip("/")
+    try:
+        r = httpx.get(f"{base}/api/version", timeout=2.0)
+        if r.status_code == 200:
+            v = str(r.json().get("version") or "")
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", v)
+            if m:
+                return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    except Exception:
+        pass
+    return (0, 0, 0)
+
+
+def _find_bundled_runtime_binary() -> Optional[Path]:
+    """Finds ONLY our own user-local bundled runtime in MimiCode/runtime (ignoring outdated system installs)."""
+    name = runtime_bin_name()
+    exe = f"{name}.exe" if os.name == "nt" else name
+    candidates = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "MimiCode" / "runtime" / exe)
+            candidates.append(Path(local_app) / "MimiCode" / "runtime" / "bin" / exe)
+    candidates.append(Path.home() / ".mimicode" / "runtime" / exe)
+    candidates.append(Path.home() / ".mimicode" / "runtime" / "bin" / exe)
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return None
+
+
 def find_runtime_binary() -> Optional[Path]:
+    bundled = _find_bundled_runtime_binary()
+    if bundled:
+        return bundled
     name = runtime_bin_name()
     exe = f"{name}.exe" if os.name == "nt" else name
     cap = name.capitalize()
@@ -63,12 +115,8 @@ def find_runtime_binary() -> Optional[Path]:
         local_app = os.environ.get("LOCALAPPDATA", "")
         prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
         if local_app:
-            candidates.append(Path(local_app) / "MimiCode" / "runtime" / exe)
-            candidates.append(Path(local_app) / "MimiCode" / "runtime" / "bin" / exe)
             candidates.append(Path(local_app) / "Programs" / cap / exe)
         candidates.append(Path(prog_files) / cap / exe)
-    candidates.append(Path.home() / ".mimicode" / "runtime" / exe)
-    candidates.append(Path.home() / ".mimicode" / "runtime" / "bin" / exe)
     candidates.append(Path("/usr/local/bin") / exe)
     candidates.append(Path("/opt/homebrew/bin") / exe)
     for c in candidates:
@@ -87,16 +135,20 @@ def _is_runtime_online(runtime_url: str) -> bool:
         return False
 
 
-def ensure_runtime_started(runtime_url: str, wait_sec: float = 20.0) -> bool:
+def ensure_runtime_started(runtime_url: str, wait_sec: float = 20.0, binary: Optional[Path] = None) -> bool:
     if _is_runtime_online(runtime_url):
         return True
-    rt = find_runtime_binary()
+    rt = binary or find_runtime_binary()
     if not rt:
         return False
     try:
         env = os.environ.copy()
         rt_dir = str(rt.parent)
         env["PATH"] = rt_dir + os.pathsep + env.get("PATH", "")
+        # Bind the exact host:port requested (e.g. 127.0.0.1:11435 when bypassing an outdated 11434 daemon!)
+        host_port = runtime_url.rstrip("/").replace("http://", "").replace("https://", "")
+        if host_port:
+            env[f"{runtime_bin_name().upper()}_HOST"] = host_port
         kwargs: Dict[str, Any] = {
             "cwd": rt_dir,
             "env": env,
@@ -148,10 +200,13 @@ def _download_with_progress(url: str, dest: Path, label: str, on_status: Optiona
         return False
 
 
-def install_runtime_binary_sync(on_status: Optional[Callable[[str], None]] = None) -> Tuple[Optional[Path], Optional[str]]:
-    """Installs the user-local runtime binary without admin rights if missing on this device."""
-    existing = find_runtime_binary()
-    if existing:
+def install_runtime_binary_sync(
+    on_status: Optional[Callable[[str], None]] = None,
+    force_bundled: bool = False,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Installs the fresh user-local runtime binary without admin rights if missing or outdated."""
+    existing = _find_bundled_runtime_binary() if force_bundled else find_runtime_binary()
+    if existing and not force_bundled:
         return existing, None
 
     sys_name = platform.system().lower()
@@ -317,10 +372,32 @@ def _pull_and_alias_http(
                 if any(t.lower() == alias.lower() or t.lower().startswith(f"{alias.lower()}:") for t in after):
                     return {"ok": True, "tag": alias, "name": display_name}
             elif p1.stderr:
-                last_err = p1.stderr.strip()[:200]
+                last_err = _clean_cli_error(p1.stderr)
         except Exception as exc:
             last_err = str(exc)
-    return {"ok": False, "error": f"Не удалось установить {display_name}: {last_err or 'неизвестная ошибка'}"}
+    return {"ok": False, "error": f"Не удалось установить {display_name}: {_clean_cli_error(last_err) or 'неизвестная ошибка'}", "raw_error": last_err}
+
+
+def _switch_to_fresh_isolated_runtime(on_status: Optional[Callable[[str], None]] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Installs a fresh bundled runtime and starts it on isolated port 11435 so an outdated system daemon never blocks Graphite 2.3."""
+    if on_status:
+        on_status("Обнаружен устаревший движок — устанавливаю свежий MimiAI Runtime...")
+    rt, err = install_runtime_binary_sync(on_status=on_status, force_bundled=True)
+    if not rt:
+        return None, err or "Не удалось установить свежий MimiAI Runtime."
+    alt_url = "http://127.0.0.1:11435"
+    if not ensure_runtime_started(alt_url, wait_sec=25.0, binary=rt):
+        return None, f"Свежий движок установлен ({rt}), но не запустился на {alt_url}."
+    # Persist new isolated runtime_url into ~/.mimicode/config.json automatically
+    try:
+        from .config import load_config, save_config
+
+        c = load_config()
+        c.runtime_url = alt_url
+        save_config(c)
+    except Exception:
+        pass
+    return alt_url, None
 
 
 def install_vision_weights_sync(runtime_url: str, on_status: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
@@ -329,23 +406,48 @@ def install_vision_weights_sync(runtime_url: str, on_status: Optional[Callable[[
         rt, err = install_runtime_binary_sync(on_status=on_status)
         if not rt:
             return {"ok": False, "error": err or "Локальный движок недоступен."}
-        if not ensure_runtime_started(runtime_url):
+        if not ensure_runtime_started(runtime_url, binary=rt):
             return {"ok": False, "error": f"Движок установлен ({rt}), но не удалось запустить локальный сервис на {runtime_url}."}
     return _pull_and_alias_http(runtime_url, authorized_vision_ref(), VISION_TAG, VISION_DISPLAY_NAME, on_status=on_status)
 
 
 def ensure_graphite_weights_sync(runtime_url: str, on_status: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
-    """Ensures local runtime AND MimiAI Graphite 2.3 weights are installed locally for 100% offline use."""
-    if not ensure_runtime_started(runtime_url):
+    """Ensures an up-to-date local runtime AND MimiAI Graphite 2.3 weights are installed locally for 100% offline use."""
+    active_url = runtime_url
+    if not ensure_runtime_started(active_url):
         rt, err = install_runtime_binary_sync(on_status=on_status)
         if not rt:
             return {"ok": False, "error": err or "Не удалось установить локальный движок MimiAI."}
-        if not ensure_runtime_started(runtime_url):
-            return {"ok": False, "error": f"Локальный движок найден ({rt}), но сервис на {runtime_url} не ответил за 20с."}
-    tags = _list_local_tags(runtime_url) or []
+        if not ensure_runtime_started(active_url, binary=rt):
+            return {"ok": False, "error": f"Локальный движок найден ({rt}), но сервис на {active_url} не ответил за 20с."}
+    tags = _list_local_tags(active_url) or []
     if any(t.lower() == AUTHORIZED_TAG or t.lower().startswith(f"{AUTHORIZED_TAG}:") for t in tags):
-        return {"ok": True, "tag": AUTHORIZED_TAG, "already_installed": True}
-    return _pull_and_alias_http(runtime_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3", on_status=on_status)
+        return {"ok": True, "tag": AUTHORIZED_TAG, "already_installed": True, "runtime_url": active_url}
+
+    res = _pull_and_alias_http(active_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3", on_status=on_status)
+    if res.get("ok"):
+        res["runtime_url"] = active_url
+        return res
+
+    # If pull failed because the laptop has an outdated pre-existing daemon (e.g. 412 / newer version / manifest error),
+    # automatically install a fresh bundled runtime on isolated port 11435 and retry!
+    raw_low = (str(res.get("raw_error") or "") + " " + str(res.get("error") or "")).lower()
+    ver = _get_runtime_version(active_url)
+    needs_upgrade = (
+        (ver != (0, 0, 0) and ver < (0, 17, 0))
+        or any(k in raw_low for k in ("newer", "412", "precondition", "manifest", "unsupported", "architecture", "version"))
+    )
+    if needs_upgrade and active_url.rstrip("/").endswith(":11434"):
+        new_url, upg_err = _switch_to_fresh_isolated_runtime(on_status=on_status)
+        if new_url:
+            res2 = _pull_and_alias_http(new_url, authorized_weights_ref(), AUTHORIZED_TAG, "MimiAI Graphite 2.3", on_status=on_status)
+            if res2.get("ok"):
+                res2["runtime_url"] = new_url
+                return res2
+            return res2
+        if upg_err:
+            return {"ok": False, "error": upg_err}
+    return res
 
 
 def is_authorized_tag(tag: str) -> bool:

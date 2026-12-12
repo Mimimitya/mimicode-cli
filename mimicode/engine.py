@@ -136,6 +136,8 @@ class GraphiteEngine:
         if (not online) or (not names) or (not has_preferred and is_authorized_tag(preferred)):
             res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url)
             if res.get("ok"):
+                if res.get("runtime_url"):
+                    cfg.runtime_url = str(res["runtime_url"])
                 online, names, err = await self._discover_runtime_models(cfg)
             else:
                 install_err = str(res.get("error") or "")
