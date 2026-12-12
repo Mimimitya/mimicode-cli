@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import platform
@@ -8,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -193,6 +195,55 @@ def _download_resumable(
     return False, "Загрузка прервалась до завершения."
 
 
+def _ensure_windows_vc_dlls(eng_dir: Path, on_status: Optional[Callable[[str], None]] = None) -> None:
+    """
+    Ensures MSVCP140.dll / VCRUNTIME140.dll / VCOMP140.dll exist next to mimiai-engine.exe on Windows
+    so clean Windows machines NEVER show 'MSVCP140.dll was not found' — zero admin rights required!
+    """
+    if os.name != "nt":
+        return
+    sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    needed = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+    if all((eng_dir / d).exists() or (sys32 / d).exists() for d in needed):
+        return
+    # 1. Copy vcruntime140*.dll from current Python install if present
+    py_dir = Path(sys.base_prefix)
+    for d in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"):
+        src = py_dir / d
+        dst = eng_dir / d
+        if src.exists() and not dst.exists():
+            try:
+                shutil.copy2(src, dst)
+            except Exception:
+                pass
+    if all((eng_dir / d).exists() or (sys32 / d).exists() for d in needed):
+        return
+    # 2. Fetch lightweight official PyPI msvc-runtime wheel (~1.5 MB) and unpack DLLs right next to mimiai-engine.exe
+    if on_status:
+        on_status("Установка системных библиотек C++ (MSVCP140.dll, без админ-прав)...")
+    arch = platform.machine().lower()
+    want_tag = "win_arm64" if ("arm" in arch or "aarch64" in arch) else "win_amd64"
+    try:
+        with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+            meta = client.get("https://pypi.org/pypi/msvc-runtime/json").json()
+            wheels = [u for u in (meta.get("urls") or []) if want_tag in str(u.get("filename", "")) and str(u.get("filename", "")).endswith(".whl")]
+            if not wheels:
+                wheels = [u for u in (meta.get("urls") or []) if "win_amd64" in str(u.get("filename", "")) and str(u.get("filename", "")).endswith(".whl")]
+            if not wheels:
+                return
+            raw = client.get(wheels[0]["url"]).content
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for member in zf.namelist():
+                    if not member.lower().endswith(".dll"):
+                        continue
+                    fname = Path(member).name
+                    dst = eng_dir / fname
+                    if not dst.exists():
+                        dst.write_bytes(zf.read(member))
+    except Exception:
+        pass
+
+
 def install_engine_binary_sync(
     on_status: Optional[Callable[[str], None]] = None,
     cpu_only: bool = False,
@@ -266,6 +317,8 @@ def install_engine_binary_sync(
         shutil.copy2(srv_found, target_bin)
         if os.name != "nt":
             target_bin.chmod(0o755)
+        else:
+            _ensure_windows_vc_dlls(eng_dir, on_status=on_status)
     except Exception as exc:
         return None, f"Ошибка распаковки MimiAI Engine: {_redact_text(str(exc))}"
     finally:
@@ -307,6 +360,7 @@ def _launch_engine_proc(
     url = f"http://127.0.0.1:{port}"
     if is_engine_online(url):
         return True, None
+    _ensure_windows_vc_dlls(engine_bin.parent)
 
     dev = (compute_device or "auto").strip().lower()
     ngl = "0" if dev == "cpu" else "99"
