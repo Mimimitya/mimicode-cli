@@ -21,19 +21,34 @@ curl -fsSL https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install
 wget -qO- https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install.sh | bash
 ```
 
+## Установка Remote-версии для VPS / VDS (0% нагрузки моделей на сервер)
+
+На VPS/VDS не скачиваются никакие нейросети — сервер запускает лёгкий хост и выдаёт код `MIMI-RMT-...`, который вставляется в основной `mimi` на мощном ПК командой `/remote <код>`:
+
+- **Linux / macOS VPS:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install-remote.sh | bash
+  ```
+- **Windows VDS (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/Mimimitya/mimicode-cli/main/install-remote.ps1 | iex
+  ```
+- **Запуск на сервере:** `mimi remote` (или `mimi remote --port 8765`), затем на основном ПК: `/remote MIMI-RMT-...`.
+
 ## Запуск
 
 ```bash
 mimi                  # Полноэкранный TUI с выбором папки и системным проводником
 mimi -d ./project     # Открыть сразу в указанной папке
+mimi remote           # Запустить лёгкий Remote-хост на VPS/VDS
 mimi "запрос"         # Одноразовая задача в текущей папке
 mimi doctor           # Диагностика MimiAI Graphite 2.3
 ```
 
 ## Возможности
 
-- **Только `MimiAI Graphite 2.3`** — локальная работа без облачных ключей с выбором устройства вычислений в `/config` (**Авто**, **Видеокарта GPU/VRAM**, **Оперативная память CPU/RAM**).
-- **Голосовая диктовка по `F8`** — офлайн запись и вставка речи прямо в поле ввода с живым индикатором громкости.
-- **Командная работа `/swarm` + `/chat`** — параллельная работа нескольких агентов с живым чатом.
+- **MimiAI Graphite 2.3 + опциональная MimiAI Vision 1-o** — локальная работа без облачных ключей, выбор **GPU / RAM** в `/config`, визуальный анализ 3D/интерфейсов/`$computer` (`/vision` или автоматический вызов).
+- **Remote VPS режим (`/remote <код>`)** — файлы и терминал выполняются на сервере, а вычисления модели идут на вашем мощном ПК.
+- **Постоянный `/swarm` до `/unswarm` + пинги `@Агент`** — команда продолжает работать вместе на каждом запросе, с живым чатом `/chat` и персональными поручениями через `@`.
+- **Голосовая диктовка по `F8`** и **мгновенная отмена по `Esc`**.
 - **Инкрементальное обновление `/update`** — подтягивает только изменения без полной переустановки.
-- **Полноэкранный TUI** — выбор/создание папки, проводник системы, список актуальных чатов, выпадающий список команд `/` и `$`, `/permissions`, `/skill`, `/mcp`.

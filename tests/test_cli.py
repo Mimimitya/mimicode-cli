@@ -22,6 +22,8 @@ def test_nda_no_vendor_leaks() -> None:
         ROOT / "README.md",
         ROOT / "install.sh",
         ROOT / "install.ps1",
+        ROOT / "install-remote.sh",
+        ROOT / "install-remote.ps1",
         ROOT / "pyproject.toml",
     ]
     for path in files_to_scan:
@@ -272,11 +274,57 @@ def test_error_recovery_does_not_abort(tmp_dir: Path) -> None:
     asyncio.run(run())
 
 
+def test_remote_vps_and_persistent_swarm(tmp_dir: Path) -> None:
+    import asyncio
+    import threading
+    from mimicode.remote import RemoteClient, create_remote_server, encode_remote_code
+    from mimicode.swarm_engine import SwarmBoard, build_swarm_roster
+
+    # 1. End-to-end Remote VPS server + RemoteClient
+    remote_dir = tmp_dir / "vps_workspace"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    srv, tok = create_remote_server(remote_dir, bind="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        code = encode_remote_code("127.0.0.1", port, tok)
+        assert code.startswith("MIMI-RMT-")
+
+        async def check_remote() -> None:
+            client = await RemoteClient.connect(code)
+            r1 = await client.call_async("create_file", {"file": "hello.txt", "content": "line1\nline2\n"})
+            assert r1["ok"] is True
+            r2 = await client.call_async("read_file", {"file": "hello.txt"})
+            assert r2["ok"] is True and "line1" in r2["content"]
+            r3 = await client.call_async("add_change", {"file": "hello.txt", "place": "line2", "replacement": "line2_fixed"})
+            assert r3["ok"] is True
+            assert "line2_fixed" in (remote_dir / "hello.txt").read_text(encoding="utf-8")
+
+        asyncio.run(check_remote())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Persistent /swarm session + @agent mentions + /unswarm
+    board = SwarmBoard()
+    roster = build_swarm_roster(2, 3, ["Архитектор", "Верстальщик"])
+    board.reset("Тест", roster)
+    assert board.session_active is True
+    pinged_by_name = board.resolve_mentions("@Агент-2 проверь CSS")
+    assert len(pinged_by_name) == 1 and pinged_by_name[0].name == "Агент-2"
+    pinged_by_role = board.resolve_mentions("@Верстальщик поправь отступы")
+    assert len(pinged_by_role) == 1 and pinged_by_role[0].role == "Верстальщик"
+    board.stop_session()
+    assert board.session_active is False
+
+
 if __name__ == "__main__":
     test_nda_no_vendor_leaks()
     test_config_customization()
     with tempfile.TemporaryDirectory() as td:
         test_parser_and_tools(Path(td))
         test_error_recovery_does_not_abort(Path(td))
+        test_remote_vps_and_persistent_swarm(Path(td))
         test_tui_fullscreen_and_picker(Path(td))
     print("ALL_CLI_TESTS_PASSED")

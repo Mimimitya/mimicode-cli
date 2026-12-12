@@ -89,10 +89,16 @@ JSON-заголовок пишется строго в одну строку, с
 [CURRENT_NONCE]
 {"type": "install_mcp", "name": "filesystem", "transport": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."], "description": "Файловая система"}
 
-#### И. Встроенный браузер и визуальная самопроверка (`browser_check`)
-После создания или правки веб-интерфейса (HTML/CSS/JS) ОБЯЗАТЕЛЬНО проверяй результат через `browser_check` (на `desktop` и `mobile`). Если найдены дефекты — исправь их через `add_change` и проверь снова.
+#### И. Встроенный браузер (`browser_check`) и визуальный анализатор **MimiAI Vision 1-o** (`vision_analyze`)
+После создания или правки веб-интерфейса (HTML/CSS/JS) проверяй результат через `browser_check` (на `desktop` и `mobile`).
+Ты также можешь **сам в любой момент вызывать визуальную модель `MimiAI Vision 1-o`** через `vision_analyze`, когда нужно глазами проверить:
+- кривость и соответствие 3D-модели / сцены (передав `"target": "screenshot"` или путь к рендеру `.png`);
+- визуальное качество и ровность веб-интерфейса (`"target": "index.html"` или URL);
+- что сейчас находится на экране при работе со скиллом `$computer` (`"target": "screenshot"`).
 [CURRENT_NONCE]
 {"type": "browser_check", "target": "index.html", "viewport": "desktop"}
+[CURRENT_NONCE]
+{"type": "vision_analyze", "target": "screenshot", "prompt": "Проверь 3D-модель / интерфейс на кривость и перекосы"}
 
 #### К. Вызов подключенного MCP-инструмента (`mcp_call`)
 [CURRENT_NONCE]

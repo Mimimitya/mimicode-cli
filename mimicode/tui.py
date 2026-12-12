@@ -21,6 +21,7 @@ from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, 
 from textual.widgets.option_list import Option
 
 from . import MODEL_DISPLAY_NAME, __version__
+from ._rt_codec import VISION_DISPLAY_NAME
 from .chat_store import ChatSession, ChatStore
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
 from .context_store import ContextStore
@@ -29,6 +30,7 @@ from .mcp_manager import MCPManager
 from .native_bridge import has_native_core
 from .orchestrator import AgentOrchestrator
 from .preflight import collect_preflight_snapshot
+from .remote import RemoteClient
 from .skills_manager import SkillsManager
 from .swarm_engine import SwarmBoard, SwarmCoordinator
 from .tools import WorkspaceTools
@@ -97,8 +99,11 @@ THEME_ACCENT_HEX = {
 
 SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/plan", "Пошаговый план и выполнение"),
-    ("/swarm", "Команда агентов (выбор мин/макс агентов и ролей)"),
+    ("/swarm", "Запустить команду агентов (работает до /unswarm, пинг через @)"),
+    ("/unswarm", "Остановить и распустить команду агентов"),
     ("/chat", "Открыть живой чат команды агентов (доступно в работе)"),
+    ("/remote", "Подключить удалённый VPS/VDS: /remote <код> или /remote off"),
+    ("/vision", "Запустить MimiAI Vision 1-o (/vision <цель>, /vision install|on|off)"),
     ("/permissions", "Разрешения на правки файлов (auto / ask)"),
     ("/update", "Инкрементальное обновление CLI (без переустановки)"),
     ("/chats", "Список актуальных чатов (продолжить общение)"),
@@ -1240,6 +1245,75 @@ class SettingsModal(ModalScreen[bool]):
         self.dismiss(True)
 
 
+class VisionSetupModal(ModalScreen[Optional[str]]):
+    """One-time prompt asking whether to install MimiAI Vision 1-o or skip to save memory."""
+
+    CSS = """
+    VisionSetupModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.80);
+    }
+    #vis-box {
+        width: 78;
+        height: auto;
+        background: #141418;
+        padding: 2 3;
+    }
+    #vis-title {
+        color: #FFFFFF;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #vis-desc {
+        color: #A1A1AA;
+        margin-bottom: 2;
+    }
+    #vis-actions {
+        height: 3;
+        align: left middle;
+    }
+    #vis-install {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+        border: none;
+        margin-right: 2;
+    }
+    #vis-skip {
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "skip", "Пропустить")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="vis-box"):
+            yield Static(f"Установить {VISION_DISPLAY_NAME}?", id="vis-title")
+            yield Static(
+                f"{VISION_DISPLAY_NAME} — встроенная визуальная модель (~3.3 ГБ).\n"
+                "Используется для проверки кривости 3D-моделей и интерфейсов, "
+                "работы скилла $computer и ручного анализа по команде /vision.\n\n"
+                "Если нужно сэкономить память/диск — откажитесь (позже можно установить через /vision install).",
+                id="vis-desc",
+            )
+            with Horizontal(id="vis-actions"):
+                yield Button(f"Установить {VISION_DISPLAY_NAME}", id="vis-install")
+                yield Button("Пропустить (сэкономить память)", id="vis-skip")
+
+    def action_skip(self) -> None:
+        self.dismiss("skip")
+
+    @on(Button.Pressed, "#vis-install")
+    def _on_install(self) -> None:
+        self.dismiss("install")
+
+    @on(Button.Pressed, "#vis-skip")
+    def _on_skip(self) -> None:
+        self.dismiss("skip")
+
+
 class MimiTUIApp(App):
     """Fullscreen terminal interface for MimiCode CLI (no raw terminal visible)."""
 
@@ -1446,7 +1520,9 @@ class MimiTUIApp(App):
         dev_map = {"auto": "Авто", "gpu": "GPU", "cpu": "RAM"}
         dev = dev_map.get(self.cfg.compute_device, "Авто")
         label = self.engine.get_display_name(self.cfg)
-        return f"{label} ({dev})  ·  Папка: {self.cfg.workspace_path}  ·  Файлы: {mode}"
+        loc = f"REMOTE: {self.tools.remote.label}" if self.tools.remote is not None else f"Папка: {self.cfg.workspace_path}"
+        sw = f"  ·  SWARM ({len(self.swarm_board.agents)})" if self.swarm_board.session_active else ""
+        return f"{label} ({dev})  ·  {loc}  ·  Файлы: {mode}{sw}"
 
     def _apply_theme_colors(self) -> None:
         accent = THEME_ACCENT_HEX.get(self.cfg.theme, "#FFFFFF")
@@ -1473,8 +1549,63 @@ class MimiTUIApp(App):
             await self.engine.check_health(self.cfg)
             self.query_one("#top-meta", Static).update(self._meta_text())
             await self.engine.warmup_model(self.cfg)
+            if not self.cfg.vision_prompted and len(self.screen_stack) == 1:
+                already = await self.orchestrator.vision.is_installed(self.cfg)
+                if already:
+                    self.cfg.vision_prompted = True
+                    self.cfg.vision_enabled = True
+                    save_config(self.cfg)
+                else:
+                    def _after_vis_choice(choice: Optional[str]) -> None:
+                        self.cfg.vision_prompted = True
+                        if choice == "install":
+                            self.cfg.vision_enabled = True
+                            save_config(self.cfg)
+                            self._install_vision_bg()
+                        else:
+                            self.cfg.vision_enabled = False
+                            save_config(self.cfg)
+                            try:
+                                scroll = self.query_one("#chat-scroll", VerticalScroll)
+                                scroll.mount(
+                                    Static(
+                                        f"{VISION_DISPLAY_NAME} пропущена (память сэкономлена). Установить позже: /vision install",
+                                        classes="msg-sys",
+                                    )
+                                )
+                                scroll.scroll_end(animate=False)
+                            except Exception:
+                                pass
+
+                    self.push_screen(VisionSetupModal(), _after_vis_choice)
         except Exception:
             pass
+
+    @work(exclusive=False)
+    async def _install_vision_bg(self) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        status_bar = self.query_one("#status-line", Static)
+        scroll.mount(Static(f"Загружаю веса {VISION_DISPLAY_NAME} (~3.3 ГБ)...", classes="msg-sys"))
+        scroll.scroll_end(animate=False)
+        status_bar.update(f"Установка {VISION_DISPLAY_NAME}...")
+        try:
+            res = await self.orchestrator.vision.install(self.cfg)
+            if res.get("ok"):
+                self.cfg.vision_enabled = True
+                self.cfg.vision_prompted = True
+                save_config(self.cfg)
+                scroll.mount(
+                    Static(
+                        f"{VISION_DISPLAY_NAME} установлена и готова! "
+                        "Используйте /vision <цель> или позвольте агенту вызывать её автоматически.",
+                        classes="msg-sys",
+                    )
+                )
+            else:
+                scroll.mount(Static(f"Ошибка установки {VISION_DISPLAY_NAME}: {res.get('error')}", classes="msg-err"))
+            scroll.scroll_end(animate=False)
+        finally:
+            status_bar.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
 
     @work(exclusive=False)
     async def _check_auto_update_bg(self) -> None:
@@ -1760,7 +1891,7 @@ class MimiTUIApp(App):
 
     def _update_command_popup(self, text: str) -> None:
         popup = self.query_one("#cmd-popup", OptionList)
-        match = re.search(r"(?:^|\s)([/$])([a-zA-Z0-9_-]*)$", text)
+        match = re.search(r"(?:^|\s)([/$@])([a-zA-Zа-яА-ЯёЁ0-9_-]*)$", text)
         if not match:
             popup.remove_class("visible")
             popup.clear_options()
@@ -1773,6 +1904,19 @@ class MimiTUIApp(App):
 
         if prefix == "/":
             candidates = SLASH_COMMANDS
+        elif prefix == "@":
+            if not self.swarm_board.agents:
+                popup.remove_class("visible")
+                popup.clear_options()
+                self._ac_tokens = []
+                return
+            candidates = [
+                (f"@{ag.name}", f"{ag.role} ({ag.status}) — персональное поручение")
+                for ag in self.swarm_board.agents
+            ] + [
+                (f"@{ag.role}", f"{ag.name} — пинг по роли")
+                for ag in self.swarm_board.agents
+            ]
         else:
             candidates = [
                 ("$computer", "Управление ПК (открыть в Chrome, приложения, клики)"),
@@ -1877,6 +2021,57 @@ class MimiTUIApp(App):
 
             self.push_screen(SwarmSetupModal(initial_task=initial_task), _after_swarm_cfg)
             return
+        if cmd in ("/unswarm", "/usnwarm"):
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            if self.swarm_board.session_active:
+                self.swarm_board.stop_session()
+                self._apply_theme_colors()
+                scroll.mount(Static("Команда /swarm остановлена и распущена. Возврат в обычный режим.", classes="msg-sys"))
+            else:
+                scroll.mount(Static("Команда /swarm сейчас не активна.", classes="msg-sys"))
+            scroll.scroll_end(animate=False)
+            return
+        if cmd in ("/remote", "/unremote"):
+            arg = text.split(maxsplit=1)[1].strip() if " " in text else ""
+            if cmd == "/unremote" or arg.lower() in ("off", "disconnect", "stop"):
+                self.tools.remote = None
+                self._apply_theme_colors()
+                scroll = self.query_one("#chat-scroll", VerticalScroll)
+                scroll.mount(Static("Remote VPS отключён. Работа возвращена на локальную папку.", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+                return
+            if not arg:
+                scroll = self.query_one("#chat-scroll", VerticalScroll)
+                cur = f"Подключён: {self.tools.remote.label}" if self.tools.remote else "Не подключён"
+                scroll.mount(
+                    Static(
+                        f"Remote VPS ({cur}).\n"
+                        "На VPS запустите: mimi remote\n"
+                        "Затем здесь введите: /remote <код подключения>\n"
+                        "Отключить: /remote off",
+                        classes="msg-sys",
+                    )
+                )
+                scroll.scroll_end(animate=False)
+                return
+            self._connect_remote_bg(arg)
+            return
+        if cmd in ("/vision", "/vission") and len(parts) == 2 and parts[1].lower() in ("install", "on", "off"):
+            sub = parts[1].lower()
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            if sub == "install":
+                self._install_vision_bg()
+            elif sub == "on":
+                self.cfg.vision_enabled = True
+                save_config(self.cfg)
+                scroll.mount(Static(f"{VISION_DISPLAY_NAME} включена.", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+            else:
+                self.cfg.vision_enabled = False
+                save_config(self.cfg)
+                scroll.mount(Static(f"{VISION_DISPLAY_NAME} отключена.", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+            return
         if cmd == "/folder":
             self.action_change_folder()
             return
@@ -1903,7 +2098,75 @@ class MimiTUIApp(App):
             self.push_screen(PermissionsModal(self.cfg.permission_mode), _after_perm)
             return
 
+        # If /swarm session is active, route ALL regular messages (and @agent pings) to the team until /unswarm!
+        non_swarm_cmds = ("/exit", "/quit", "/clear", "/doctor", "/context", "/skills", "/mcps", "/update", "/vision", "/vission")
+        if self.swarm_board.session_active and cmd not in non_swarm_cmds:
+            self._continue_swarm_task(text)
+            return
+
         self._handle_input(text)
+
+    @work(exclusive=False)
+    async def _connect_remote_bg(self, code: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(Static("Подключаюсь к удалённому серверу (Remote VPS)...", classes="msg-sys"))
+        scroll.scroll_end(animate=False)
+        try:
+            client = await RemoteClient.connect(code)
+            self.tools.remote = client
+            self._apply_theme_colors()
+            scroll.mount(
+                Static(
+                    f"Подключён Remote VPS: {client.label}\n"
+                    "Все файлы и команды выполняются на сервере, а модель вычисляется локально на вашем ПК.\n"
+                    "Отключить: /remote off",
+                    classes="msg-sys",
+                )
+            )
+        except Exception as exc:
+            scroll.mount(Static(f"Ошибка подключения /remote: {exc}", classes="msg-err"))
+        scroll.scroll_end(animate=False)
+
+    @work(group="swarm", exclusive=True)
+    async def _continue_swarm_task(self, text: str) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        status_bar = self.query_one("#status-line", Static)
+        self._busy = True
+        status_bar.update("Команда работает... /chat — чат · @Агент — пинг · /unswarm — выход · Esc — стоп")
+        scroll.mount(Static(f"Вы (команде): {text}", classes="msg-user"))
+        scroll.scroll_end(animate=False)
+
+        def _on_ev(ev: dict) -> None:
+            etype = ev.get("event")
+            ag = ev.get("agent", "")
+            if etype == "tool_start" and self.cfg.show_tool_logs:
+                scroll.mount(Static(f"> [{ag}] {ev.get('tool')}  {ev.get('label')}", classes="msg-tool"))
+                scroll.scroll_end(animate=False)
+            elif etype == "patch_applied" and self.cfg.show_tool_logs:
+                scroll.mount(Static(f"  [{ag}] [Записано] {ev.get('file')}", classes="msg-tool"))
+                scroll.scroll_end(animate=False)
+
+        try:
+            res = await self.swarm_coordinator.run_followup(self.cfg, text, on_event=_on_ev)
+            scroll.mount(Static(f"{self.engine.get_display_name(self.cfg)} · Команда ({len(res['agents'])})", classes="msg-asst-head"))
+            self._mount_answer(scroll, res.get("answer") or "Команда выполнила запрос.")
+            meta = []
+            if self.cfg.show_timing:
+                meta.append(f"Думали {res.get('elapsed_sec', 0):.1f} сек")
+            if res.get("modified_files"):
+                meta.append("Файлы: " + ", ".join(m.get("file", "") for m in res["modified_files"]))
+            meta.append("Команда активна (пинг: @Агент, чат: /chat, распустить: /unswarm)")
+            scroll.mount(Static(" · ".join(meta), classes="msg-meta"))
+            scroll.scroll_end(animate=False)
+        except asyncio.CancelledError:
+            scroll.mount(Static("Текущий шаг команды остановлен (Esc). Команда остаётся активна до /unswarm.", classes="msg-sys"))
+            scroll.scroll_end(animate=False)
+            raise
+        finally:
+            self._busy = False
+            self._apply_theme_colors()
+            status_bar.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
+            self.query_one("#prompt-input", ChatTextArea).focus()
 
     @work(group="agent", exclusive=True)
     async def _handle_input(self, line: str) -> None:

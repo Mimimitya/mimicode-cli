@@ -336,8 +336,10 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="mimi",
         description=f"MimiCode CLI — локальный ИИ-агент разработки на базе {MODEL_DISPLAY_NAME}",
     )
-    parser.add_argument("prompt", nargs="*", help="Запрос или подкоманда (config, doctor)")
+    parser.add_argument("prompt", nargs="*", help="Запрос или подкоманда (config, doctor, remote, update)")
     parser.add_argument("-d", "--dir", dest="workspace_dir", help="Путь к проекту (по умолчанию текущая папка)")
+    parser.add_argument("--port", type=int, default=8765, help="Порт для режима `mimi remote` (по умолчанию 8765)")
+    parser.add_argument("--host", dest="public_host", default="", help="Внешний IP/домен для кода `mimi remote`")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--ask", action="store_true", help="Подтверждать изменения файлов вручную")
     mode_group.add_argument("--auto", action="store_true", help="Записывать изменения сразу")
@@ -357,6 +359,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
     if len(tokens) == 1 and tokens[0] == "doctor":
         asyncio.run(session.run_doctor())
+        return
+    if len(tokens) == 1 and tokens[0] == "remote":
+        from .remote import run_remote_host
+
+        run_remote_host(
+            workspace_dir=args.workspace_dir,
+            port=args.port,
+            advertise_host=args.public_host or None,
+        )
         return
     if len(tokens) == 1 and tokens[0] == "update":
         from .updater import apply_incremental_update

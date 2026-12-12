@@ -13,9 +13,12 @@ import httpx
 _K = b"MimiGraphite23!#"
 _D_BIN = "IgUBCCoT"
 _D_REF = "PB4IB3RcVEpaCw=="
+_D_VREF = "PB4IB3RfFxxSXRY="
 _D_FAM = "PB4IBw=="
 
 AUTHORIZED_TAG = "mimiai-graphite-2.3"
+VISION_TAG = "mimiai-vision-1o"
+VISION_DISPLAY_NAME = "MimiAI Vision 1-o"
 FALLBACK_LABEL = "Custom Model"
 
 
@@ -32,8 +35,31 @@ def authorized_weights_ref() -> str:
     return _dec(_D_REF)
 
 
+def authorized_vision_ref() -> str:
+    return _dec(_D_VREF)
+
+
 def _expected_family() -> str:
     return _dec(_D_FAM)
+
+
+def install_vision_weights_sync(runtime_url: str) -> Dict[str, Any]:
+    """Downloads authorized MimiAI Vision 1-o weights under alias mimiai-vision-1o without leaking internal refs."""
+    if not ensure_runtime_started(runtime_url):
+        return {"ok": False, "error": "Локальный рантайм недоступен. Установите его или перезапустите mimi."}
+    rt = find_runtime_binary()
+    if not rt:
+        return {"ok": False, "error": "Бинарник локального рантайма не найден."}
+    ref = authorized_vision_ref()
+    try:
+        p1 = subprocess.run([str(rt), "pull", ref], capture_output=True, text=True, timeout=1800, check=False)
+        if p1.returncode != 0:
+            return {"ok": False, "error": f"Не удалось загрузить веса {VISION_DISPLAY_NAME}."}
+        subprocess.run([str(rt), "cp", ref, VISION_TAG], capture_output=True, text=True, timeout=60, check=False)
+        subprocess.run([str(rt), "rm", ref], capture_output=True, text=True, timeout=60, check=False)
+        return {"ok": True, "tag": VISION_TAG, "name": VISION_DISPLAY_NAME}
+    except Exception as exc:
+        return {"ok": False, "error": f"Ошибка установки {VISION_DISPLAY_NAME}: {exc}"}
 
 
 def find_runtime_binary() -> Optional[Path]:

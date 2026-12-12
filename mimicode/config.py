@@ -68,6 +68,8 @@ class CLIConfig:
     show_timing: bool = True
     show_tool_logs: bool = True
     auto_update: bool = True
+    vision_enabled: bool = True
+    vision_prompted: bool = False
     temperature: float = 0.2
     max_iterations: int = 60
     max_file_raw_tokens: int = 5000

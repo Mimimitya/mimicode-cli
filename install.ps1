@@ -241,6 +241,24 @@ if ($rtExe -and (Test-Path $rtExe)) {
         } else {
             Write-Host "      MimiAI Graphite 2.3 already installed."
         }
+        if ($installed -notmatch "mimiai-vision-1o") {
+            $wantVision = ""
+            try {
+                $wantVision = Read-Host "Install optional MimiAI Vision 1-o (3D/UI visual checks & `$computer, ~3.3 GB)? [y/N]"
+            } catch {}
+            if ($wantVision -match "^[yYdD]") {
+                Write-Host "      Downloading MimiAI Vision 1-o weights (~3.3 GB)..."
+                $vRef = Decode-Payload "PB4IB3RfFxxSXRY="
+                & $rtExe pull $vRef 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    & $rtExe cp $vRef "mimiai-vision-1o" 2>$null | Out-Null
+                    & $rtExe rm $vRef 2>$null | Out-Null
+                    Write-Host "      MimiAI Vision 1-o ready."
+                }
+            } else {
+                Write-Host "      Skipped MimiAI Vision 1-o (memory saved; install later via /vision install)."
+            }
+        }
     } else {
         Write-Host "      Warning: Local runtime did not start in time. Restart terminal and run: mimi"
     }

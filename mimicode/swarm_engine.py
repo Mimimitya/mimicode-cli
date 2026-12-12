@@ -58,7 +58,8 @@ class SwarmBoard:
         self.agents: List[SwarmAgentSpec] = []
         self.messages: List[SwarmMessage] = []
         self.task: str = ""
-        self.active: bool = False
+        self.active: bool = False          # True while a swarm turn is actively running
+        self.session_active: bool = False  # Persistent until /unswarm!
         self._next_id: int = 1
         self._listeners: List[Callable[[str, Any], None]] = []
 
@@ -67,8 +68,35 @@ class SwarmBoard:
         self.agents = agents
         self.messages = []
         self.active = True
+        self.session_active = True
         self._next_id = 1
         self._notify("reset", None)
+
+    def stop_session(self) -> None:
+        self.active = False
+        self.session_active = False
+        for ag in self.agents:
+            ag.status = "idle"
+        self.post("Система", "Swarm", "#71717A", "Команда распущена (/unswarm).")
+        self._notify("reset", None)
+
+    def resolve_mentions(self, text: str) -> List[SwarmAgentSpec]:
+        """Finds agents explicitly pinged via @Агент-1 or @Роль in the user's message."""
+        if not self.agents or "@" not in text:
+            return []
+        import re
+
+        tokens = [m.lower() for m in re.findall(r"@([\wА-Яа-яЁё-]+)", text)]
+        if not tokens:
+            return []
+        matched: List[SwarmAgentSpec] = []
+        for ag in self.agents:
+            n_low = ag.name.lower()
+            r_low = ag.role.lower()
+            if any(t == n_low or t == r_low or n_low.startswith(t) or r_low.startswith(t) for t in tokens):
+                if ag not in matched:
+                    matched.append(ag)
+        return matched
 
     def subscribe(self, fn: Callable[[str, Any], None]) -> Callable[[], None]:
         self._listeners.append(fn)
@@ -287,6 +315,101 @@ class SwarmCoordinator:
 
             return {
                 "answer": lead_res["answer"] or "Команда завершила работу.",
+                "modified_files": deduped,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+                "agents": [f"{a.name} ({a.role})" for a in roster],
+            }
+        finally:
+            self.board.active = False
+
+    async def run_followup(
+        self,
+        cfg: CLIConfig,
+        message: str,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Continues working with the existing persistent swarm roster until /unswarm. Supports @agent pings."""
+        t0 = time.perf_counter()
+        roster = self.board.agents
+        if not roster:
+            return await self.run_swarm(cfg, task=message, on_event=on_event)
+
+        self.board.active = True
+        self.board.task = message
+        pinged = self.board.resolve_mentions(message)
+        to_tag = ", ".join(a.name for a in pinged) if pinged else "all"
+        user_msg = self.board.post("Вы", "Постановщик", "#FFFFFF", message, to=to_tag)
+        all_modified: List[Dict[str, str]] = []
+
+        try:
+            # Personal @ping mode: directly dispatch to the pinged agent(s)
+            if pinged:
+                async def run_pinged(ag: SwarmAgentSpec) -> Dict[str, Any]:
+                    self.board.react(user_msg.id, "OK")
+                    prompt = (
+                        f"Пользователь лично обратился к тебе (@{ag.name} — {ag.role}):\n{message}\n\n"
+                        "Выполни именно эту личную просьбу, внеси необходимые правки, "
+                        "отчитайся в `team_message` и дай понятный итог в `final`."
+                    )
+                    return await self._run_single_agent(cfg, ag, prompt, on_event=on_event)
+
+                results = await asyncio.gather(*(run_pinged(a) for a in pinged))
+                answers = []
+                for r in results:
+                    all_modified.extend(r["modified_files"])
+                    if r.get("answer"):
+                        answers.append(f"**{r['agent']} ({r['role']}):**\n{r['answer']}")
+                return {
+                    "answer": "\n\n".join(answers) or "Агент выполнил поручение.",
+                    "modified_files": all_modified,
+                    "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    "agents": [f"{a.name} ({a.role})" for a in pinged],
+                }
+
+            # Otherwise continue collaborating as the full active team!
+            lead = roster[0]
+            workers = roster[1:]
+            if not workers:
+                res = await self._run_single_agent(cfg, lead, message, on_event=on_event)
+                return {
+                    "answer": res["answer"],
+                    "modified_files": res["modified_files"],
+                    "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    "agents": [f"{lead.name} ({lead.role})"],
+                }
+
+            self.board.set_status(lead.name, "working")
+            brief = self.board.post(
+                lead.name,
+                lead.role,
+                lead.color,
+                f"Новый запрос от пользователя: «{message}». Команда, продолжаем совместную работу по ролям!",
+            )
+
+            async def run_w(w: SwarmAgentSpec) -> Dict[str, Any]:
+                self.board.react(brief.id, "OK")
+                w_prompt = (
+                    f"Новое задание команде: {message}\n"
+                    f"Твоя роль: {w.name} ({w.role}). Выполни свою часть с учётом предыдущих шагов команды, "
+                    "внеси правки и отчитайся в `team_message`."
+                )
+                return await self._run_single_agent(cfg, w, w_prompt, on_event=on_event)
+
+            w_results = await asyncio.gather(*(run_w(w) for w in workers))
+            for wr in w_results:
+                all_modified.extend(wr["modified_files"])
+
+            summary_prompt = (
+                f"Команда выполнила новый запрос «{message}».\n"
+                f"Последние отчёты:\n{self.board.format_recent_for_prompt(20)}\n\n"
+                "Проверь результат и дай чёткое заключение пользователю в `final`."
+            )
+            lead_res = await self._run_single_agent(cfg, lead, summary_prompt, on_event=on_event)
+            all_modified.extend(lead_res["modified_files"])
+            seen = set()
+            deduped = [m for m in all_modified if m.get("file") and not (m["file"] in seen or seen.add(m["file"]))]
+            return {
+                "answer": lead_res["answer"] or "Команда выполнила задачу.",
                 "modified_files": deduped,
                 "elapsed_sec": round(time.perf_counter() - t0, 2),
                 "agents": [f"{a.name} ({a.role})" for a in roster],

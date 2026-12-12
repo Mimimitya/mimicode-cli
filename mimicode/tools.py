@@ -82,6 +82,7 @@ class WorkspaceTools:
         self.engine = engine
         self.context_store = context_store
         self.pending_patches: Dict[str, PendingPatch] = {}
+        self.remote: Any = None  # Optional RemoteClient connected via /remote <code>
 
     def _resolve_path(self, cfg: CLIConfig, rel_or_abs: str) -> Tuple[Path, str]:
         ws = Path(cfg.workspace_path).resolve()
@@ -95,6 +96,8 @@ class WorkspaceTools:
         return target, rel
 
     def list_files(self, cfg: CLIConfig, subpath: str = ".", max_entries: int = 120) -> Dict[str, Any]:
+        if self.remote is not None:
+            return self.remote.call_sync("list_files", {"path": subpath, "max_entries": max_entries})
         native_res = native_list_files(cfg.workspace_path, subpath, max_entries)
         if native_res and native_res.get("ok"):
             return native_res
@@ -119,6 +122,8 @@ class WorkspaceTools:
         return {"ok": True, "root": rel, "files": entries, "truncated": False}
 
     async def read_file(self, cfg: CLIConfig, file_path: str, lines: Optional[List[int]] = None) -> Dict[str, Any]:
+        if self.remote is not None:
+            return await self.remote.call_async("read_file", {"file": file_path, "lines": lines})
         try:
             target, rel = self._resolve_path(cfg, file_path)
             if not target.exists() or not target.is_file():
@@ -152,6 +157,8 @@ class WorkspaceTools:
         }
 
     def search_code(self, cfg: CLIConfig, query: str, glob: Optional[str] = None, max_matches: int = 60) -> Dict[str, Any]:
+        if self.remote is not None:
+            return self.remote.call_sync("search_code", {"query": query, "glob": glob, "max_matches": max_matches})
         native_res = native_search_code(cfg.workspace_path, query, glob or "", max_matches)
         if native_res and native_res.get("ok"):
             return native_res
@@ -196,6 +203,8 @@ class WorkspaceTools:
         return {"ok": True, "engine": "python", "matches": matches, "count": len(matches)}
 
     async def run_command(self, cfg: CLIConfig, command: str) -> Dict[str, Any]:
+        if self.remote is not None:
+            return await self.remote.call_async("run_command", {"command": command, "timeout": cfg.command_timeout_sec})
         ws = Path(cfg.workspace_path).resolve()
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -216,6 +225,11 @@ class WorkspaceTools:
             return {"ok": False, "exit_code": -1, "output": f"Ошибка: {exc}"}
 
     async def apply_or_queue_change(self, cfg: CLIConfig, file_path: str, explanation: str, place: str, replacement: str) -> Dict[str, Any]:
+        if self.remote is not None:
+            return await self.remote.call_async(
+                "add_change",
+                {"file": file_path, "explanation": explanation, "place": place, "replacement": replacement},
+            )
         try:
             target, rel = self._resolve_path(cfg, file_path)
             if not target.exists():
@@ -238,6 +252,11 @@ class WorkspaceTools:
     async def apply_or_queue_create(self, cfg: CLIConfig, file_path: str, explanation: str, content: str) -> Dict[str, Any]:
         if not content:
             return {"ok": False, "error": f"Пустое содержимое для {file_path}"}
+        if self.remote is not None:
+            return await self.remote.call_async(
+                "create_file",
+                {"file": file_path, "explanation": explanation, "content": content},
+            )
         try:
             target, rel = self._resolve_path(cfg, file_path)
         except Exception as exc:

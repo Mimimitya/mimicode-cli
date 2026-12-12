@@ -19,6 +19,7 @@ from .preflight import collect_preflight_snapshot, format_preflight_block
 from .skills_manager import SkillsManager
 from .stream_parser import ParsedCommand, StreamingProtocolParser, generate_nonce
 from .tools import WorkspaceTools
+from .vision import VisionEngine
 from .web_search import custom_web_search, fetch_url_smart
 
 
@@ -40,6 +41,7 @@ class AgentOrchestrator:
         self.mcp = mcp
         self.browser = BuiltinBrowserEngine()
         self.computer = ComputerUseEngine()
+        self.vision = VisionEngine()
 
     def _build_local_system_prompt(
         self,
@@ -86,6 +88,7 @@ class AgentOrchestrator:
             '- Команда в терминале: {"type": "run_command", "command": "..."}',
             '- Поиск в интернете: {"type": "web_search", "query": "..."}',
             '- Открыть в браузере: {"type": "computer_action", "action": "open_url", "url": "index.html", "browser": "chrome", "new_tab": true, "explanation": "Открываю сайт"}',
+            '- Визуальная проверка (MimiAI Vision 1-o для 3D, UI, $computer): {"type": "vision_analyze", "target": "screenshot|index.html|img.png", "prompt": "Что проверить"}',
             '- Запрещено повторять одинаковые фразы или крутиться в <plan>. Действуй сразу и чётко.',
             "",
             f"[ФАЙЛЫ В ПАПКЕ]: {files_preview}",
@@ -135,7 +138,12 @@ class AgentOrchestrator:
         )
         if active_label != MODEL_DISPLAY_NAME:
             identity = identity.replace(MODEL_DISPLAY_NAME, active_label)
-        preflight_block = format_preflight_block(collect_preflight_snapshot(cfg.workspace_path))
+        if self.tools.remote is not None:
+            r_snap = self.tools.remote.call_sync("preflight", {})
+            snap = r_snap.get("snapshot") if r_snap.get("ok") else collect_preflight_snapshot(cfg.workspace_path)
+            preflight_block = format_preflight_block(snap) + f"\n[REMOTE VPS CONNECTED: {self.tools.remote.label}]"
+        else:
+            preflight_block = format_preflight_block(collect_preflight_snapshot(cfg.workspace_path))
         context_block = f"[GLOBAL MEMORY: context.json]\n```json\n{self.context_store.get_serialized()}\n```"
 
         listing = self.tools.list_files(cfg, ".", max_entries=50)
@@ -220,6 +228,40 @@ class AgentOrchestrator:
                 f"Установи скилл автономно без ручных форм. Запрос: {arg}. "
                 "Прочитай ссылку через fetch_url или локальный файл через read_file, затем зарегистрируй через install_skill и сообщи имя $скилла."
             )
+        elif clean.startswith("/vision") or clean.startswith("/vission"):
+            arg = clean.split(maxsplit=1)[1].strip() if " " in clean else ""
+            target = "screenshot"
+            v_prompt = arg or "Подробно проанализируй изображение/экран: опиши, что видно, и укажи любые визуальные дефекты или кривости."
+            if arg:
+                first_tok = arg.split()[0]
+                if (
+                    first_tok.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".html", ".htm"))
+                    or first_tok.lower().startswith(("http://", "https://"))
+                    or first_tok.lower() in ("screen", "screenshot", "экран")
+                ):
+                    target = first_tok
+                    v_prompt = arg[len(first_tok):].strip() or v_prompt
+            yield {"event": "tool_start", "tool": "vision_analyze", "label": f"MimiAI Vision 1-o ({target})"}
+            vres = await self.vision.analyze(cfg, target=target, prompt=v_prompt, browser_engine=self.browser)
+            yield {
+                "event": "tool_result",
+                "tool": "vision_analyze",
+                "ok": vres.get("ok", False),
+                "summary": vres.get("source", target) if vres.get("ok") else str(vres.get("error")),
+            }
+            ans = (
+                f"**MimiAI Vision 1-o** ({vres.get('source', target)}):\n\n{vres.get('analysis')}"
+                if vres.get("ok")
+                else f"Ошибка MimiAI Vision 1-o: {vres.get('error')}"
+            )
+            yield {
+                "event": "final",
+                "model": "MimiAI Vision 1-o",
+                "answer": ans,
+                "modified_files": [],
+                "elapsed_sec": round(time.perf_counter() - t_start, 2),
+            }
+            return
         elif clean.startswith("/mcp"):
             arg = clean[len("/mcp"):].strip()
             clean = (
@@ -650,6 +692,30 @@ class AgentOrchestrator:
             tnames = [t.get("name", "?") for t in srv.get("tools", [])]
             yield {"event": "tool_result", "tool": "install_mcp", "ok": True, "summary": f"${srv.get('name')} · инструментов: {len(tnames)}"}
             tool_results.append(f"[TOOL RESULT: install_mcp ${srv.get('name')}] Подключен ({transport}). Инструменты ({len(tnames)}): {', '.join(tnames)}")
+            return
+
+        if ctype == "vision_analyze":
+            target = str(p.get("target", "screenshot") or "screenshot")
+            v_prompt = str(p.get("prompt", "Проверь изображение на дефекты и опиши, что на нём."))
+            yield {"event": "tool_start", "tool": "vision_analyze", "label": f"MimiAI Vision 1-o ({target})"}
+            res = await self.vision.analyze(cfg, target=target, prompt=v_prompt, browser_engine=self.browser)
+            ok = bool(res.get("ok", False))
+            yield {
+                "event": "tool_result",
+                "tool": "vision_analyze",
+                "ok": ok,
+                "summary": f"{res.get('source', target)}" if ok else str(res.get("error")),
+            }
+            if ok:
+                yield {"_tool_ok": True}
+                completed_actions.append(f"MimiAI Vision 1-o: {res.get('source', target)}")
+                tool_results.append(f"[TOOL RESULT: vision_analyze (MimiAI Vision 1-o · {res.get('source')})]\n{res.get('analysis')}")
+            else:
+                yield {"_tool_error": True}
+                tool_results.append(
+                    f"[TOOL RESULT: vision_analyze] ОШИБКА: {res.get('error')}"
+                    f"{self._error_hint(f'vision:{target}', error_counts)}"
+                )
             return
 
         if ctype == "browser_check":
