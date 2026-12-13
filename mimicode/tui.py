@@ -294,8 +294,54 @@ def read_image_from_clipboard() -> Optional[Tuple[Path, int, int]]:
     return None
 
 
+def _try_image_from_path_text(raw: str) -> Optional[Tuple[Path, int, int]]:
+    """Detects a pasted or drag-and-dropped image file path (e.g. 'C:\\...\\pic.png' or '\"/path/img.jpg\"')."""
+    cleaned = (raw or "").strip().strip('"').strip("'").strip()
+    if not cleaned or "\n" in cleaned or len(cleaned) > 400:
+        return None
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+    p = Path(cleaned)
+    if p.suffix.lower() not in img_exts:
+        return None
+    if not (p.exists() and p.is_file()):
+        return None
+    attach_dir = Path.home() / ".mimicode" / "attachments"
+    attach_dir.mkdir(parents=True, exist_ok=True)
+    out = attach_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}_{p.stem[:20]}.png"
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(p) as im:
+            im.save(out, format="PNG")
+            return out, im.width, im.height
+    except Exception:
+        shutil.copy2(p, out)
+        return out, 0, 0
+
+
+def pick_image_native_os() -> Optional[Tuple[Path, int, int]]:
+    """Opens native OS file dialog to pick an image if clipboard has no image."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.askopenfilename(
+            title="MimiAI — Выберите изображение",
+            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"), ("Все файлы", "*.*")],
+        )
+        root.destroy()
+        if picked:
+            return _try_image_from_path_text(picked)
+    except Exception:
+        pass
+    return None
+
+
 class ChatTextArea(TextArea):
-    """Multi-line prompt box where Enter submits, Shift+Enter adds a newline, and Ctrl+V pastes text OR images."""
+    """Multi-line prompt box where Enter submits, Shift+Enter adds a newline, and Ctrl+V / Alt+V / Drag&Drop attaches images."""
 
     class Submitted(events.Message):
         def __init__(self, control: "ChatTextArea", value: str) -> None:
@@ -319,27 +365,49 @@ class ChatTextArea(TextArea):
         def control(self) -> "ChatTextArea":
             return self._control
 
-    def on_paste(self, event: events.Paste) -> None:
-        if event.text:
-            self.insert(event.text)
-            event.stop()
-            event.prevent_default()
+    def action_paste(self) -> None:
+        """Override TextArea's built-in Ctrl+V action to attach clipboard images first, then paste full UTF-8 text."""
+        img = read_image_from_clipboard()
+        if img is not None:
+            p, w, h = img
+            self.post_message(self.ImagePasted(self, p, w, h))
+            return
+        clip = read_text_from_clipboard()
+        if clip:
+            as_img = _try_image_from_path_text(clip)
+            if as_img is not None:
+                p, w, h = as_img
+                self.post_message(self.ImagePasted(self, p, w, h))
+                return
+            self.insert(clip)
 
-    async def _on_key(self, event: events.Key) -> None:
-        if event.key == "ctrl+v":
+    def on_paste(self, event: events.Paste) -> None:
+        raw = event.text or ""
+        if not raw.strip():
             img = read_image_from_clipboard()
             if img is not None:
                 p, w, h = img
                 self.post_message(self.ImagePasted(self, p, w, h))
-                event.stop()
-                event.prevent_default()
-                return
-            clip = read_text_from_clipboard()
-            if clip:
-                self.insert(clip)
-                event.stop()
-                event.prevent_default()
-                return
+            event.stop()
+            event.prevent_default()
+            return
+        as_img = _try_image_from_path_text(raw)
+        if as_img is not None:
+            p, w, h = as_img
+            self.post_message(self.ImagePasted(self, p, w, h))
+            event.stop()
+            event.prevent_default()
+            return
+        self.insert(raw)
+        event.stop()
+        event.prevent_default()
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "ctrl+v":
+            self.action_paste()
+            event.stop()
+            event.prevent_default()
+            return
         if event.key == "enter":
             event.stop()
             event.prevent_default()
@@ -1730,6 +1798,8 @@ class MimiTUIApp(App):
 
     BINDINGS = [
         Binding("ctrl+c", "copy_or_quit", "Копировать / Выход", priority=True),
+        Binding("ctrl+v", "paste_smart", "Вставить", priority=True),
+        Binding("alt+v", "paste_image", "Прикрепить фото", priority=True),
         Binding("ctrl+o", "change_folder", "Сменить папку"),
         Binding("f8", "toggle_voice", "Голосовая диктовка", priority=True),
         Binding("escape", "stop_current_task", "Остановить работу", priority=True),
@@ -1788,6 +1858,7 @@ class MimiTUIApp(App):
             yield Button("Актуальные чаты", id="btn-main-chats", classes="bottom-btn")
             yield Button("Новый чат", id="btn-main-new", classes="bottom-btn")
             yield Button("Папка", id="btn-main-folder", classes="bottom-btn")
+            yield Button("Фото", id="btn-main-photo", classes="bottom-btn")
             yield Static(
                 "/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход",
                 id="status-line",
@@ -1969,6 +2040,64 @@ class MimiTUIApp(App):
                 pass
             return
         self.exit()
+
+    def action_paste_smart(self) -> None:
+        """Priority Ctrl+V handler: attaches clipboard image if present, else pastes text into focused input."""
+        if len(self.screen_stack) > 1:
+            clip = read_text_from_clipboard()
+            if clip:
+                foc = self.focused
+                if isinstance(foc, Input):
+                    foc.insert_text_at_cursor(clip.replace("\r\n", " ").replace("\n", " "))
+                elif isinstance(foc, TextArea):
+                    foc.insert(clip)
+            return
+        img = read_image_from_clipboard()
+        if img is not None:
+            self._attached_images.append(img)
+            self._refresh_attach_banner()
+            return
+        clip = read_text_from_clipboard()
+        if clip:
+            as_img = _try_image_from_path_text(clip)
+            if as_img is not None:
+                self._attached_images.append(as_img)
+                self._refresh_attach_banner()
+                return
+            try:
+                inp = self.query_one("#prompt-input", ChatTextArea)
+                inp.insert(clip)
+                inp.focus()
+            except Exception:
+                pass
+
+    def action_paste_image(self) -> None:
+        """Alt+V (works even in Windows Terminal where WT intercepts Ctrl+V) — attaches clipboard image or opens picker."""
+        if len(self.screen_stack) > 1:
+            return
+        img = read_image_from_clipboard()
+        if img is not None:
+            self._attached_images.append(img)
+            self._refresh_attach_banner()
+            return
+        clip = read_text_from_clipboard()
+        if clip:
+            as_img = _try_image_from_path_text(clip)
+            if as_img is not None:
+                self._attached_images.append(as_img)
+                self._refresh_attach_banner()
+                return
+        sb = self.query_one("#status-line", Static)
+        sb.update("В буфере нет картинки — выберите файл...")
+        picked = pick_image_native_os()
+        if picked is not None:
+            self._attached_images.append(picked)
+            self._refresh_attach_banner()
+        sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
+
+    @on(Button.Pressed, "#btn-main-photo")
+    def _btn_main_photo(self) -> None:
+        self.action_paste_image()
 
     def action_change_folder(self) -> None:
         self.push_screen(FolderPickerScreen(Path(self.cfg.workspace_path), self.chat_store), self._on_folder_picked)
