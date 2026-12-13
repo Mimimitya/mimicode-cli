@@ -125,6 +125,32 @@ else:
     print('      Warning:', res.get('error'))
 "
 
+IND_RAM="$("$TARGET_PY" -c "from mimicode._rt_codec import is_indium_eligible, is_indium_installed_local, get_system_ram_gb; print(int(get_system_ram_gb()) if (is_indium_eligible() and not is_indium_installed_local()) else 0)" 2>/dev/null || echo 0)"
+if [ "$IND_RAM" != "0" ] && [ -n "$IND_RAM" ]; then
+  WANT_IND="n"
+  if [ -r /dev/tty ]; then
+    printf "Detected %s GB RAM! Install optional flagship MimiAI Indium 2.5 (SSD-mmap + KV q8_0 + MTP)? [y/N]: " "$IND_RAM" > /dev/tty
+    read -r WANT_IND < /dev/tty || WANT_IND="n"
+  fi
+  case "$WANT_IND" in
+    [yY]|[yY][eE][sS]|[dD])
+      "$TARGET_PY" -c "
+from mimicode._rt_codec import INDIUM_DISPLAY_NAME, INDIUM_TAG, install_indium_weights_sync
+from mimicode.config import load_config, save_config
+res = install_indium_weights_sync(on_status=lambda s: print('     ', s, flush=True))
+if res.get('ok'):
+    c = load_config(); c.runtime_model = INDIUM_TAG; c.model_display_name = INDIUM_DISPLAY_NAME; c.indium_prompted = True; save_config(c)
+    print('      MimiAI Indium 2.5 ready and activated!')
+else:
+    print('      Warning:', res.get('error'))
+"
+      ;;
+    *)
+      echo "      Skipped MimiAI Indium 2.5 (install later anytime via /update indium)."
+      ;;
+  esac
+fi
+
 VIS_OK="$("$TARGET_PY" -c "from mimicode._rt_codec import is_vision_installed_local; print('1' if is_vision_installed_local() else '0')" 2>/dev/null || echo 0)"
 if [ "$VIS_OK" != "1" ]; then
   WANT_VIS="n"

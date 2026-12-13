@@ -144,6 +144,28 @@ else:
     print('      Warning:', res.get('error'))
 "
 
+$indEligible = & $targetPy -c "from mimicode._rt_codec import is_indium_eligible, is_indium_installed_local, get_system_ram_gb; print(f'{int(get_system_ram_gb())}' if (is_indium_eligible() and not is_indium_installed_local()) else '0')" 2>$null
+if ($indEligible -and ($indEligible -ne "0")) {
+    $wantIndium = ""
+    try {
+        $wantIndium = Read-Host "Detected ${indEligible} GB RAM! Install optional flagship MimiAI Indium 2.5 (SSD-mmap + KV q8_0 + MTP)? [y/N]"
+    } catch {}
+    if ($wantIndium -match "^[yYdD]") {
+        & $targetPy -c "
+from mimicode._rt_codec import INDIUM_DISPLAY_NAME, INDIUM_TAG, install_indium_weights_sync
+from mimicode.config import load_config, save_config
+res = install_indium_weights_sync(on_status=lambda s: print('     ', s, flush=True))
+if res.get('ok'):
+    c = load_config(); c.runtime_model = INDIUM_TAG; c.model_display_name = INDIUM_DISPLAY_NAME; c.indium_prompted = True; save_config(c)
+    print('      MimiAI Indium 2.5 ready and activated!')
+else:
+    print('      Warning:', res.get('error'))
+"
+    } else {
+        Write-Host "      Skipped MimiAI Indium 2.5 (install later anytime via /update indium)."
+    }
+}
+
 $visInstalled = & $targetPy -c "from mimicode._rt_codec import is_vision_installed_local; print('1' if is_vision_installed_local() else '0')" 2>$null
 if ($visInstalled -ne "1") {
     $wantVision = ""

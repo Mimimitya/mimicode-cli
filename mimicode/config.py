@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal
 
 from . import MODEL_DISPLAY_NAME
-from ._rt_codec import AUTHORIZED_TAG, DEFAULT_ENGINE_URL, FALLBACK_LABEL, is_authorized_tag
+from ._rt_codec import AUTHORIZED_TAG, DEFAULT_ENGINE_URL, FALLBACK_LABEL, display_name_for_tag, is_authorized_tag
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATE_DIR = Path.home() / ".mimicode"
@@ -70,6 +70,7 @@ class CLIConfig:
     auto_update: bool = True
     vision_enabled: bool = True
     vision_prompted: bool = False
+    indium_prompted: bool = False
     temperature: float = 0.2
     max_iterations: int = 60
     max_file_raw_tokens: int = 5000
@@ -103,7 +104,7 @@ def load_config() -> CLIConfig:
         cfg.runtime_model = env_model
     if cfg.compute_device not in ("auto", "gpu", "cpu"):
         cfg.compute_device = "auto"
-    cfg.model_display_name = MODEL_DISPLAY_NAME if is_authorized_tag(cfg.runtime_model) else FALLBACK_LABEL
+    cfg.model_display_name = display_name_for_tag(cfg.runtime_model) if is_authorized_tag(cfg.runtime_model) else FALLBACK_LABEL
     return cfg
 
 

@@ -60,8 +60,13 @@ def test_config_customization() -> None:
     assert GraphiteEngine.build_compute_options(CLIConfig(compute_device="gpu")) == {"num_gpu": 99}
     assert GraphiteEngine.build_compute_options(CLIConfig(compute_device="cpu")) == {"num_gpu": 0}
 
-    # Third-party model protection & dynamic branding removal
+    # Third-party model protection & dynamic branding removal + Indium 2.5 support
+    from mimicode._rt_codec import INDIUM_DISPLAY_NAME, INDIUM_TAG, display_name_for_tag, get_system_ram_gb
+
     assert is_third_party_model_blocked("mimiai-graphite-2.3") is False
+    assert is_third_party_model_blocked(INDIUM_TAG) is False
+    assert display_name_for_tag(INDIUM_TAG) == INDIUM_DISPLAY_NAME == "MimiAI Indium 2.5"
+    assert get_system_ram_gb() > 0.0
     assert is_third_party_model_blocked("llama3:8b") is True
     assert verify_model_details("llama3:8b", {"details": {"family": "llama", "parameter_size": "8B"}}) is False
     assert verify_model_details("mimiai-graphite-2.3", {"details": {"family": "llama", "parameter_size": "8B"}}) is False

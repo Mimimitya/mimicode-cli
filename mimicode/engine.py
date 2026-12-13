@@ -14,11 +14,15 @@ from . import MODEL_DISPLAY_NAME
 from ._rt_codec import (
     AUTHORIZED_TAG,
     FALLBACK_LABEL,
+    INDIUM_TAG,
+    display_name_for_tag,
     ensure_graphite_weights_sync,
     ensure_runtime_started,
     get_graphite_model_path,
+    get_indium_model_paths,
     is_authorized_tag,
     is_engine_online,
+    is_indium_installed_local,
     verify_gguf_authenticity,
     verify_runtime_integrity_async,
 )
@@ -97,10 +101,14 @@ class GraphiteEngine:
 
     def get_display_name(self, cfg: CLIConfig) -> str:
         if _resolve_cloud_runtime():
-            return MODEL_DISPLAY_NAME
+            return display_name_for_tag(cfg.runtime_model) if is_authorized_tag(cfg.runtime_model) else MODEL_DISPLAY_NAME
         if not self.is_authentic or not is_authorized_tag(cfg.runtime_model):
             return FALLBACK_LABEL
-        return MODEL_DISPLAY_NAME
+        return display_name_for_tag(cfg.runtime_model)
+
+    @staticmethod
+    def is_indium_active(cfg: CLIConfig) -> bool:
+        return (cfg.runtime_model or "").strip().lower().startswith(INDIUM_TAG) and is_indium_installed_local()
 
     @staticmethod
     def build_compute_options(cfg: CLIConfig) -> Dict[str, Any]:
@@ -128,13 +136,13 @@ class GraphiteEngine:
         online, names, err = await self._discover_runtime_models(cfg)
         install_err: Optional[str] = None
 
-        # 1. Try 100% offline start from local mimiai-engine + mimiai-graphite-2.3.gguf
+        # 1. Try 100% offline start from local mimiai-engine + selected model (Graphite 2.3 or Indium 2.5)
         if not online:
-            started = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device)
+            started = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device, 35.0, cfg.runtime_model)
             if started:
                 online, names, err = await self._discover_runtime_models(cfg)
 
-        # 2. If not installed yet on a fresh laptop, install built-in engine & weights automatically once
+        # 2. If not installed yet on a fresh laptop, install built-in Graphite engine & weights automatically once
         if not online:
             res = await asyncio.to_thread(ensure_graphite_weights_sync, cfg.runtime_url, None, cfg.compute_device)
             if res.get("ok"):
@@ -146,7 +154,7 @@ class GraphiteEngine:
 
         if not online:
             detail = f" ({install_err})" if install_err else ""
-            return None, f"Встроенный движок {MODEL_DISPLAY_NAME} не запущен{detail}. Выполните /update."
+            return None, f"Встроенный движок {display_name_for_tag(cfg.runtime_model)} не запущен{detail}. Выполните /update."
 
         preferred = cfg.runtime_model.strip() or AUTHORIZED_TAG
         chosen = preferred if any(n == preferred for n in names) else (names[0] if names else AUTHORIZED_TAG)
@@ -154,28 +162,33 @@ class GraphiteEngine:
 
         authentic = await verify_runtime_integrity_async(cfg.runtime_url, chosen)
         self.is_authentic = authentic
-        cfg.model_display_name = MODEL_DISPLAY_NAME if authentic else FALLBACK_LABEL
+        cfg.model_display_name = display_name_for_tag(chosen) if authentic else FALLBACK_LABEL
         return chosen, None
 
     async def check_health(self, cfg: CLIConfig) -> Dict[str, Any]:
         cloud = _resolve_cloud_runtime()
         if cloud:
             self.is_authentic = True
-            cfg.model_display_name = MODEL_DISPLAY_NAME
+            lbl = self.get_display_name(cfg)
+            cfg.model_display_name = lbl
             return {
                 "online": True,
                 "ready": True,
                 "authentic": True,
-                "model_name": MODEL_DISPLAY_NAME,
+                "model_name": lbl,
                 "compute_device": cfg.compute_device,
                 "runtime_url": cfg.runtime_url.rstrip("/"),
                 "error": None,
             }
         # Fast non-downloading health check first (100% offline)
-        online = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device)
+        online = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device, 35.0, cfg.runtime_model)
         if online:
-            self.is_authentic = verify_gguf_authenticity(get_graphite_model_path()) and is_authorized_tag(cfg.runtime_model)
-            cfg.model_display_name = MODEL_DISPLAY_NAME if self.is_authentic else FALLBACK_LABEL
+            if self.is_indium_active(cfg):
+                p1, _ = get_indium_model_paths()
+                self.is_authentic = verify_gguf_authenticity(p1, expected_tag=INDIUM_TAG)
+            else:
+                self.is_authentic = verify_gguf_authenticity(get_graphite_model_path(), expected_tag=AUTHORIZED_TAG) and is_authorized_tag(cfg.runtime_model)
+            cfg.model_display_name = display_name_for_tag(cfg.runtime_model) if self.is_authentic else FALLBACK_LABEL
         label = self.get_display_name(cfg)
         return {
             "online": online,
@@ -188,12 +201,12 @@ class GraphiteEngine:
         }
 
     async def warmup_model(self, cfg: CLIConfig) -> bool:
-        """Starts built-in mimiai-engine in background so MimiAI Graphite 2.3 is warm in GPU/RAM (100% offline once installed)."""
+        """Starts built-in mimiai-engine in background so active model is warm in GPU/RAM (100% offline once installed)."""
         if _resolve_cloud_runtime():
             return True
         if await asyncio.to_thread(is_engine_online, cfg.runtime_url):
             return True
-        return await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device)
+        return await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device, 35.0, cfg.runtime_model)
 
     async def _stream_sse_chat(
         self,
@@ -288,24 +301,41 @@ class GraphiteEngine:
             return
 
         base_url = cfg.runtime_url.rstrip("/")
-        payload = {
-            "model": tag,
-            "messages": messages,
-            "temperature": float(cfg.temperature),
-            "top_p": 0.9,
-            "repeat_penalty": 1.18,
-            "repeat_last_n": 128,
-            "max_tokens": 2048,
-            "stream": True,
-            "chat_template_kwargs": {"enable_thinking": False},
-        }
+        is_indium = self.is_indium_active(cfg) or (tag or "").lower().startswith(INDIUM_TAG)
+        if is_indium:
+            # Indium 2.5 optimizations: non-thinking fast mode + presence_penalty 1.5 to prevent repetition loops
+            payload = {
+                "model": tag,
+                "messages": messages,
+                "temperature": float(cfg.temperature),
+                "top_p": 0.9,
+                "presence_penalty": 1.5,
+                "repeat_penalty": 1.08,
+                "max_tokens": 4096,
+                "stream": True,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            t_sec = 180.0
+        else:
+            payload = {
+                "model": tag,
+                "messages": messages,
+                "temperature": float(cfg.temperature),
+                "top_p": 0.9,
+                "repeat_penalty": 1.18,
+                "repeat_last_n": 128,
+                "max_tokens": 2048,
+                "stream": True,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            t_sec = 90.0
         headers = {"Content-Type": "application/json"}
         async for ch in self._stream_sse_chat(
             f"{base_url}/v1/chat/completions",
             payload,
             headers,
             self.get_display_name(cfg),
-            timeout_sec=90.0,
+            timeout_sec=t_sec,
             enable_loop_guard=True,
         ):
             yield ch

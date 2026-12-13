@@ -25,14 +25,18 @@ _STATE_DIR.mkdir(parents=True, exist_ok=True)
 
 _K = b"MimiGraphite23!#Vault91"
 _VAULT_BLOB = (
-    "NbPYu/w8okB8b5QS+79CaQ0haFckGFGlaWYr1pHZ/qleCCyZEf++RUQwBT0ODQk4o9i4Pa+BPz9+OF7S+H6Z0zA681nMTwpD"
-    "K1q5/WrtUCN3K/SQtxLw6Tb/JKLBEYsYIsQ7ajqIBlev722Zc8mOLOS1EVRcPBdX/2G4n6sSco0XlBJHaLxPakgboHhsUQVn"
-    "wPk4IULbxTFQGoluvVjX1fmQQEX6mu85NnWLhJ/OsvL/9n9reae1glomi8ALJxE3BER2fpJGxX8+31T49bWSu7vpc+jFLT+b"
-    "UM4/kObL2lgVGgi3iRMPZvaCHoMxTI31syhdB+Mo9a5+gZIXMPBVz7BVrwpvNM2VeUaBS2fir8mTe5Fl1uwrtJyQk9ASvmC7"
-    "YwOavLn4HvT3P0D5R9GJl4sNQ445r3UHG2Di5+ul/FlnipA5hHKqpoAVZoy1JNKYPm6gl4hvqqnofw=="
+    "NbPQ/Zw8vUB476tA5UZtLQ2xqxkhLJD7fkZtBTD0lR3V+j4tYT6RXqXOXx07lWw90EkD+HO/UJaDHg79fJHF52mMysBpa4LJ"
+    "Z+aDCvztZQG5l/9LD9I3vVb1rJPXz8EA95HrI6dU2onzG2oI6qr/gEzSlu0X7Sle81May5MxaDBzWwjNhbZ/5gxAbE1Fprfa"
+    "srtGeHQacwZEKBcgrJb1LpkGrIBh/r43hqDyXTUf5RpSQSz9j4JAMBPP7m+3XhDphXX89s/nlwGUsNP69baROH0vc/bV7XNx"
+    "LpfwPwb/Pe5Ip3m+Dtm5nY9il880Xa/zPlZ8XWrRwx066fzCsJwjQsQ+77ENtELUrl2b/YNlgvbnWIU316X3SHG8nwxzyaL4"
+    "JKnEvcbCMsZALGDbDZI+gGB022WTIKmnwcMQbLpjiJ7TTX+cVOjJkqvgtZYNrBUt09Sl8boW3NyqmMhJmlHImU/CaXqXxUHR"
+    "kVC/wKhPPze36oXQLMvidB3FUjs4+93NrAhAtAk3pF2wPlTNMqGB4tvkyZ1IHKta6JvzdDbKVXfAegGxU+N3nnvjzkzK"
 )
 
 AUTHORIZED_TAG = "mimiai-graphite-2.3"
+INDIUM_TAG = "mimiai-indium-2.5"
+INDIUM_DISPLAY_NAME = "MimiAI Indium 2.5"
+INDIUM_MIN_RAM_GB = 15.0  # Detects all 16GB+ RAM machines reliably (16GB often reports ~15.7GB)
 VISION_TAG = "mimiai-vision-1o"
 VISION_DISPLAY_NAME = "MimiAI Vision 1-o"
 FALLBACK_LABEL = "Custom Model"
@@ -79,6 +83,64 @@ def get_engine_binary_path() -> Path:
 
 def get_graphite_model_path() -> Path:
     return get_models_dir() / "mimiai-graphite-2.3.gguf"
+
+
+def get_indium_model_paths() -> Tuple[Path, Path]:
+    d = get_models_dir() / "indium"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "mimiai-indium-2.5-00001-of-00002.gguf", d / "mimiai-indium-2.5-00002-of-00002.gguf"
+
+
+def get_system_ram_gb() -> float:
+    """Returns total installed system RAM in GiB (zero external dependencies)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MEMSTAT()
+            st.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return round(st.ullTotalPhys / float(1024**3), 1)
+        elif platform.system() == "Darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3, check=False).stdout.strip()
+            if out.isdigit():
+                return round(int(out) / float(1024**3), 1)
+        else:
+            for ln in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("MemTotal:"):
+                    kb = int(ln.split()[1])
+                    return round(kb / float(1024**2), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def is_indium_eligible() -> bool:
+    """True on machines with 16 GB RAM or higher."""
+    return get_system_ram_gb() >= INDIUM_MIN_RAM_GB
+
+
+def is_indium_installed_local() -> bool:
+    p1, p2 = get_indium_model_paths()
+    return (
+        p1.exists()
+        and p1.stat().st_size > 8_000_000_000
+        and p2.exists()
+        and p2.stat().st_size > 8_000_000_000
+    )
 
 
 def get_vision_model_paths() -> Tuple[Path, Path]:
@@ -331,18 +393,25 @@ def install_engine_binary_sync(
     return target_bin, None
 
 
-def verify_gguf_authenticity(model_path: Path) -> bool:
-    """Silently verifies that mimiai-graphite-2.3.gguf contains authorized architecture metadata."""
-    if not model_path.exists() or model_path.stat().st_size < 400_000_000:
+def verify_gguf_authenticity(model_path: Path, expected_tag: str = AUTHORIZED_TAG) -> bool:
+    """Silently verifies that a local .gguf file contains authorized architecture metadata."""
+    clean_tag = (expected_tag or AUTHORIZED_TAG).strip().lower()
+    min_sz = 8_000_000_000 if clean_tag.startswith(INDIUM_TAG) else 400_000_000
+    if not model_path.exists() or model_path.stat().st_size < min_sz:
         return False
     try:
         with model_path.open("rb") as f:
-            head = f.read(16384)
+            head = f.read(32768)
         if not head.startswith(b"GGUF"):
             return False
         head_low = head.lower()
-        arch = str(_vault()["arch_sig"]).encode("ascii")
-        fam = str(_vault()["fam_sig"]).encode("ascii")
+        v = _vault()
+        if clean_tag.startswith(INDIUM_TAG):
+            sig = str(v["ind_sig"]).encode("ascii")
+            fam = str(v["fam_sig"]).encode("ascii")
+            return (sig in head_low) or (fam in head_low)
+        arch = str(v["arch_sig"]).encode("ascii")
+        fam = str(v["fam_sig"]).encode("ascii")
         return (arch in head_low) or (fam in head_low)
     except Exception:
         return False
@@ -356,6 +425,7 @@ def _launch_engine_proc(
     compute_device: str = "auto",
     mmproj_path: Optional[Path] = None,
     ctx_size: int = 8192,
+    indium_mode: bool = False,
 ) -> Tuple[bool, Optional[str]]:
     url = f"http://127.0.0.1:{port}"
     if is_engine_online(url):
@@ -365,24 +435,63 @@ def _launch_engine_proc(
     dev = (compute_device or "auto").strip().lower()
     ngl = "0" if dev == "cpu" else "99"
 
-    cmd = [
-        str(engine_bin),
-        "-m",
-        str(model_path),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--ctx-size",
-        str(ctx_size),
-        "--alias",
-        alias,
-        "--no-webui",
-        "--reasoning-budget",
-        "0",
-        "-ngl",
-        ngl,
-    ]
+    if indium_mode:
+        # High-efficiency MoE + SSD/RAM mmap + 8-bit KV cache + MTP speculative decoding (depth 2)
+        ram_gb = get_system_ram_gb()
+        eff_ctx = 65536 if ram_gb >= 30.0 else 32768
+        cmd = [
+            str(engine_bin),
+            "-m",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--ctx-size",
+            str(eff_ctx),
+            "--alias",
+            alias,
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--flash-attn",
+            "on",
+            "--spec-draft-n-max",
+            "2",
+            "--fit",
+            "on",
+            "--no-webui",
+            "--reasoning-budget",
+            "0",
+        ]
+        if dev == "cpu":
+            cmd.extend(["-ngl", "0", "--cpu-moe"])
+        elif ram_gb < 30.0:
+            # 16-30GB RAM / 8-16GB VRAM: keep active MoE layers hot in VRAM, stream experts via --moe-cache-mib + SSD mmap
+            cmd.extend(["-ngl", "99", "--cpu-moe", "--moe-cache-mib", "2048"])
+        else:
+            # 32GB+ RAM / 24GB+ VRAM: let --fit maximize VRAM layers while N-gram table stays on SSD/RAM via mmap
+            cmd.extend(["-ngl", "99"])
+    else:
+        cmd = [
+            str(engine_bin),
+            "-m",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--ctx-size",
+            str(ctx_size),
+            "--alias",
+            alias,
+            "--no-webui",
+            "--reasoning-budget",
+            "0",
+            "-ngl",
+            ngl,
+        ]
     if mmproj_path and mmproj_path.exists():
         cmd.extend(["--mmproj", str(mmproj_path)])
 
@@ -403,17 +512,16 @@ def _launch_engine_proc(
             "stderr": subprocess.STDOUT,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            kwargs["creationflags"] = 0x08000000 | 0x00000200
         proc = subprocess.Popen(cmd, **kwargs)
         _pid_file(port).write_text(str(proc.pid), encoding="utf-8")
     except Exception as exc:
         return False, f"Ошибка запуска MimiAI Engine: {_redact_text(str(exc))}"
 
-    # Wait up to 35 seconds for model to load into VRAM/RAM and pass /health
-    for _ in range(70):
+    max_wait_steps = 180 if indium_mode else 70  # up to 90s for 35B MoE mmap warmup, 35s for Graphite
+    for _ in range(max_wait_steps):
         time.sleep(0.5)
         if proc.poll() is not None:
-            # Process exited early! Read log tail to see why (e.g. missing Vulkan DLL on old GPU)
             try:
                 log_f.close()
                 tail = _redact_text(log_path.read_text(encoding="utf-8", errors="replace")[-600:])
@@ -427,26 +535,44 @@ def _launch_engine_proc(
                 pass
             return True, None
 
-    return False, f"MimiAI Engine не ответил на порту {port} за 35с."
+    return False, f"MimiAI Engine не ответил на порту {port}."
 
 
 def ensure_runtime_started(
     runtime_url: str = DEFAULT_ENGINE_URL,
     compute_device: str = "auto",
     wait_sec: float = 35.0,
+    model_tag: str = AUTHORIZED_TAG,
 ) -> bool:
-    """Starts mimiai-engine locally (100% offline once installed), with automatic CPU fallback if Vulkan is unavailable."""
+    """Starts mimiai-engine locally (100% offline once installed) for either Graphite 2.3 or Indium 2.5."""
     if is_engine_online(runtime_url):
         return True
     eng = get_engine_binary_path()
-    mod = get_graphite_model_path()
-    if not eng.exists() or not mod.exists():
+    if not eng.exists():
         return False
     port = _extract_port(runtime_url, 11439)
+    use_indium = (model_tag or "").strip().lower().startswith(INDIUM_TAG) and is_indium_installed_local()
+    if use_indium:
+        mod, _mod2 = get_indium_model_paths()
+        ok, _err = _launch_engine_proc(
+            eng, mod, port=port, alias=INDIUM_TAG, compute_device=compute_device, indium_mode=True
+        )
+        if ok:
+            return True
+        if compute_device != "cpu":
+            ok2, _err2 = _launch_engine_proc(
+                eng, mod, port=port, alias=INDIUM_TAG, compute_device="cpu", indium_mode=True
+            )
+            if ok2:
+                return True
+        return False
+
+    mod = get_graphite_model_path()
+    if not mod.exists():
+        return False
     ok, _err = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device=compute_device, ctx_size=8192)
     if ok:
         return True
-    # Auto-fallback to CPU (-ngl 0) if GPU/Vulkan failed on an older laptop
     if compute_device != "cpu":
         ok2, _err2 = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device="cpu", ctx_size=8192)
         if ok2:
@@ -454,11 +580,78 @@ def ensure_runtime_started(
     return False
 
 
-def restart_engine_for_device(runtime_url: str, compute_device: str) -> bool:
+def restart_engine_for_device(runtime_url: str, compute_device: str, model_tag: str = AUTHORIZED_TAG) -> bool:
     port = _extract_port(runtime_url, 11439)
     stop_engine_process(port)
     time.sleep(0.4)
-    return ensure_runtime_started(runtime_url, compute_device=compute_device)
+    return ensure_runtime_started(runtime_url, compute_device=compute_device, model_tag=model_tag)
+
+
+def install_indium_weights_sync(
+    runtime_url: str = DEFAULT_ENGINE_URL,
+    on_status: Optional[Callable[[str], None]] = None,
+    compute_device: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Downloads MimiAI Indium 2.5 (split MoE core + SSD-mapped N-gram table) with Range resume support,
+    picking the optimal quantization profile automatically for 16-30GB vs 32GB+ RAM machines.
+    """
+    eng = get_engine_binary_path()
+    if not (eng.exists() and eng.stat().st_size > 500_000):
+        eng_path, err = install_engine_binary_sync(on_status=on_status, cpu_only=(compute_device == "cpu"))
+        if not eng_path:
+            return {"ok": False, "error": err or "Не удалось установить MimiAI Engine."}
+        eng = eng_path
+
+    p1, p2 = get_indium_model_paths()
+    v = _vault()
+    ram_gb = get_system_ram_gb()
+    use_hi = ram_gb >= 30.0
+    u1 = v["ind_hi_1"] if use_hi else v["ind_lo_1"]
+    u2 = v["ind_hi_2"] if use_hi else v["ind_lo_2"]
+    tier_label = "Pro 32GB+" if use_hi else "Adaptive 16GB+"
+
+    if not (p1.exists() and p1.stat().st_size > 8_000_000_000):
+        ok, err = _download_resumable(
+            u1,
+            p1,
+            f"Загрузка {INDIUM_DISPLAY_NAME} (часть 1/2 · {tier_label})",
+            min_bytes=8_000_000_000,
+            on_status=on_status,
+        )
+        if not ok:
+            return {"ok": False, "error": f"Не удалось загрузить {INDIUM_DISPLAY_NAME} (часть 1/2): {err}"}
+
+    if not (p2.exists() and p2.stat().st_size > 8_000_000_000):
+        ok, err = _download_resumable(
+            u2,
+            p2,
+            f"Загрузка {INDIUM_DISPLAY_NAME} (часть 2/2 · SSD-таблица)",
+            min_bytes=8_000_000_000,
+            on_status=on_status,
+        )
+        if not ok:
+            return {"ok": False, "error": f"Не удалось загрузить {INDIUM_DISPLAY_NAME} (часть 2/2): {err}"}
+
+    # Restart local engine on Indium 2.5 immediately
+    port = _extract_port(runtime_url, 11439)
+    stop_engine_process(port)
+    time.sleep(0.4)
+    if on_status:
+        on_status(f"Запуск {INDIUM_DISPLAY_NAME} (SSD-mmap + KV q8_0 + MTP)...")
+    ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device=compute_device, indium_mode=True)
+    if not ok and compute_device != "cpu":
+        ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device="cpu", indium_mode=True)
+    if not ok:
+        return {"ok": False, "error": err or f"Не удалось запустить {INDIUM_DISPLAY_NAME}."}
+
+    return {
+        "ok": True,
+        "tag": INDIUM_TAG,
+        "name": INDIUM_DISPLAY_NAME,
+        "tier": tier_label,
+        "runtime_url": runtime_url,
+    }
 
 
 def ensure_graphite_weights_sync(
@@ -610,7 +803,16 @@ def ensure_vision_started(compute_device: str = "auto") -> Tuple[bool, Optional[
 
 def is_authorized_tag(tag: str) -> bool:
     clean = (tag or "").strip().lower()
-    return clean in (AUTHORIZED_TAG, f"{AUTHORIZED_TAG}:latest")
+    return clean in (AUTHORIZED_TAG, f"{AUTHORIZED_TAG}:latest", INDIUM_TAG, f"{INDIUM_TAG}:latest")
+
+
+def display_name_for_tag(tag: str) -> str:
+    clean = (tag or "").strip().lower()
+    if clean in (INDIUM_TAG, f"{INDIUM_TAG}:latest"):
+        return INDIUM_DISPLAY_NAME
+    if clean in (AUTHORIZED_TAG, f"{AUTHORIZED_TAG}:latest"):
+        return "MimiAI Graphite 2.3"
+    return FALLBACK_LABEL
 
 
 def verify_model_details(tag: str, show_payload: Optional[Dict[str, Any]]) -> bool:
@@ -618,7 +820,10 @@ def verify_model_details(tag: str, show_payload: Optional[Dict[str, Any]]) -> bo
     if not is_authorized_tag(tag):
         return False
     if show_payload is None:
-        return verify_gguf_authenticity(get_graphite_model_path())
+        if (tag or "").strip().lower().startswith(INDIUM_TAG):
+            p1, _ = get_indium_model_paths()
+            return verify_gguf_authenticity(p1, expected_tag=INDIUM_TAG)
+        return verify_gguf_authenticity(get_graphite_model_path(), expected_tag=AUTHORIZED_TAG)
     if not isinstance(show_payload, dict):
         return False
     details = show_payload.get("details")
@@ -629,16 +834,22 @@ def verify_model_details(tag: str, show_payload: Optional[Dict[str, Any]]) -> bo
     families_list = [str(x).lower() for x in (details.get("families") or [])]
     fam_ok = (fam in family_str) or any(fam in f for f in families_list)
     param_size = str(details.get("parameter_size") or "").upper()
-    size_ok = (not param_size) or any(tok in param_size for tok in ("1.8B", "1.9B", "2B", "2.0B", "2.1B", "2.2B", "2.3B", "2.4B", "2.5B"))
+    if (tag or "").strip().lower().startswith(INDIUM_TAG):
+        size_ok = (not param_size) or any(tok in param_size for tok in ("30B", "32B", "34B", "35B", "36B"))
+    else:
+        size_ok = (not param_size) or any(tok in param_size for tok in ("1.8B", "1.9B", "2B", "2.0B", "2.1B", "2.2B", "2.3B", "2.4B", "2.5B"))
     return fam_ok and size_ok
 
 
 async def verify_runtime_integrity_async(runtime_url: str, tag: str) -> bool:
     if not is_authorized_tag(tag):
         return False
+    if (tag or "").strip().lower().startswith(INDIUM_TAG):
+        p1, _ = get_indium_model_paths()
+        return verify_gguf_authenticity(p1, expected_tag=INDIUM_TAG)
     mod = get_graphite_model_path()
     if mod.exists():
-        return verify_gguf_authenticity(mod)
+        return verify_gguf_authenticity(mod, expected_tag=AUTHORIZED_TAG)
     return False
 
 

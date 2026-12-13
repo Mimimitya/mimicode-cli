@@ -128,8 +128,9 @@ class AgentOrchestrator:
         extra_system: Optional[str] = None,
     ) -> str:
         active_label = self.engine.get_display_name(cfg) if hasattr(self.engine, "get_display_name") else MODEL_DISPLAY_NAME
-        is_local = self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False
-        if is_local:
+        is_indium = self.engine.is_indium_active(cfg) if hasattr(self.engine, "is_indium_active") else False
+        is_local_small = (self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False) and not is_indium
+        if is_local_small:
             return self._build_local_system_prompt(cfg, nonce, user_message, plan_mode, active_label, extra_system=extra_system)
         identity = (
             IDENTITY_PATH.read_text(encoding="utf-8")
@@ -271,7 +272,8 @@ class AgentOrchestrator:
             )
 
         nonce = generate_nonce()
-        is_local = self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False
+        is_indium = self.engine.is_indium_active(cfg) if hasattr(self.engine, "is_indium_active") else False
+        is_local = (self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False) and not is_indium
         system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode, extra_system=extra_system)
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         if prior_history:

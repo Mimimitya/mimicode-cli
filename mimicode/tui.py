@@ -21,7 +21,18 @@ from textual.widgets import Button, DirectoryTree, Input, Markdown, OptionList, 
 from textual.widgets.option_list import Option
 
 from . import MODEL_DISPLAY_NAME, __version__
-from ._rt_codec import VISION_DISPLAY_NAME, restart_engine_for_device
+from ._rt_codec import (
+    AUTHORIZED_TAG,
+    INDIUM_DISPLAY_NAME,
+    INDIUM_TAG,
+    VISION_DISPLAY_NAME,
+    display_name_for_tag,
+    get_system_ram_gb,
+    install_indium_weights_sync,
+    is_indium_eligible,
+    is_indium_installed_local,
+    restart_engine_for_device,
+)
 from .chat_store import ChatSession, ChatStore
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
 from .context_store import ContextStore
@@ -104,8 +115,10 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/chat", "Открыть живой чат команды агентов (доступно в работе)"),
     ("/remote", "Подключить удалённый VPS/VDS: /remote <код> или /remote off"),
     ("/vision", "Запустить MimiAI Vision 1-o (/vision <цель>, /vision install|on|off)"),
+    ("/model", "Переключить модель (graphite / indium) или установить Indium 2.5"),
+    ("/indium", "Установить / активировать флагман MimiAI Indium 2.5 (от 16 ГБ RAM)"),
     ("/permissions", "Разрешения на правки файлов (auto / ask)"),
-    ("/update", "Инкрементальное обновление CLI (без переустановки)"),
+    ("/update", "Обновление CLI (/update или /update indium для установки Indium 2.5)"),
     ("/chats", "Список актуальных чатов (продолжить общение)"),
     ("/new", "Начать новый чат в текущей папке"),
     ("/skill", "Авто-установка скилла по ссылке GitHub или файлу"),
@@ -1179,6 +1192,19 @@ class SettingsModal(ModalScreen[bool]):
                     classes="set-ctrl",
                 )
             with Horizontal(classes="set-row"):
+                yield Static("Активная модель", classes="set-label")
+                model_opts = [("MimiAI Graphite 2.3 (быстрая)", AUTHORIZED_TAG)]
+                if is_indium_installed_local():
+                    model_opts.append((f"{INDIUM_DISPLAY_NAME} (флагман 16GB+ RAM)", INDIUM_TAG))
+                cur_mod = self.cfg.runtime_model if any(v == self.cfg.runtime_model for _, v in model_opts) else AUTHORIZED_TAG
+                yield Select(
+                    model_opts,
+                    value=cur_mod,
+                    allow_blank=False,
+                    id="set-model",
+                    classes="set-ctrl",
+                )
+            with Horizontal(classes="set-row"):
                 yield Static("Устройство вычислений", classes="set-label")
                 yield Select(
                     [
@@ -1229,6 +1255,8 @@ class SettingsModal(ModalScreen[bool]):
     @on(Button.Pressed, "#set-save")
     def _save(self) -> None:
         self.cfg.theme = str(self.query_one("#set-theme", Select).value)  # type: ignore[assignment]
+        self.cfg.runtime_model = str(self.query_one("#set-model", Select).value)
+        self.cfg.model_display_name = display_name_for_tag(self.cfg.runtime_model)
         self.cfg.compute_device = str(self.query_one("#set-compute", Select).value)  # type: ignore[assignment]
         self.cfg.permission_mode = str(self.query_one("#set-mode", Select).value)  # type: ignore[assignment]
         self.cfg.show_plan = self.query_one("#set-plan", Switch).value
@@ -1310,6 +1338,83 @@ class VisionSetupModal(ModalScreen[Optional[str]]):
         self.dismiss("install")
 
     @on(Button.Pressed, "#vis-skip")
+    def _on_skip(self) -> None:
+        self.dismiss("skip")
+
+
+class IndiumSetupModal(ModalScreen[Optional[str]]):
+    """Optional prompt on 16GB+ RAM machines offering to install flagship MimiAI Indium 2.5."""
+
+    CSS = """
+    IndiumSetupModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.80);
+    }
+    #ind-box {
+        width: 80;
+        height: auto;
+        background: #141418;
+        padding: 2 3;
+    }
+    #ind-title {
+        color: #FFFFFF;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #ind-desc {
+        color: #A1A1AA;
+        margin-bottom: 2;
+    }
+    #ind-actions {
+        height: 3;
+        align: left middle;
+    }
+    #ind-install {
+        background: #FFFFFF;
+        color: #000000;
+        text-style: bold;
+        border: none;
+        margin-right: 2;
+    }
+    #ind-skip {
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "skip", "Пропустить")]
+
+    def __init__(self, ram_gb: float) -> None:
+        super().__init__()
+        self.ram_gb = ram_gb
+
+    def compose(self) -> ComposeResult:
+        tier = "Pro 32GB+ (~29.8 ГБ на SSD)" if self.ram_gb >= 30.0 else "Adaptive 16GB+ (~26.7 ГБ на SSD)"
+        with Vertical(id="ind-box"):
+            yield Static(f"Доступна новая флагманская модель {INDIUM_DISPLAY_NAME}!", id="ind-title")
+            yield Static(
+                f"На вашем компьютере обнаружено {self.ram_gb:.0f} ГБ RAM — система подходит для {INDIUM_DISPLAY_NAME}.\n"
+                f"Профиль: {tier}.\n\n"
+                "Встроенные оптимизации MimiAI Engine:\n"
+                "• SSD/RAM mmap-выгрузка большой N-gram таблицы (экономия 12+ ГБ VRAM)\n"
+                "• 8-bit KV-кэш (q8_0) + Flash Attention (до 65K контекста)\n"
+                "• Speculative Decoding (MTP depth 2) для ускорения генерации\n\n"
+                "Установить сейчас или остаться на лёгкой MimiAI Graphite 2.3? (Позже: /update indium)",
+                id="ind-desc",
+            )
+            with Horizontal(id="ind-actions"):
+                yield Button(f"Установить {INDIUM_DISPLAY_NAME}", id="ind-install")
+                yield Button("Остаться на Graphite 2.3", id="ind-skip")
+
+    def action_skip(self) -> None:
+        self.dismiss("skip")
+
+    @on(Button.Pressed, "#ind-install")
+    def _on_install(self) -> None:
+        self.dismiss("install")
+
+    @on(Button.Pressed, "#ind-skip")
     def _on_skip(self) -> None:
         self.dismiss("skip")
 
@@ -1549,6 +1654,29 @@ class MimiTUIApp(App):
             await self.engine.check_health(self.cfg)
             self.query_one("#top-meta", Static).update(self._meta_text())
             await self.engine.warmup_model(self.cfg)
+            if not self.cfg.indium_prompted and is_indium_eligible() and not is_indium_installed_local() and len(self.screen_stack) == 1:
+                ram_gb = get_system_ram_gb()
+
+                def _after_ind_choice(choice: Optional[str]) -> None:
+                    self.cfg.indium_prompted = True
+                    save_config(self.cfg)
+                    if choice == "install":
+                        self._install_indium_bg()
+                    else:
+                        try:
+                            scroll = self.query_one("#chat-scroll", VerticalScroll)
+                            scroll.mount(
+                                Static(
+                                    f"{INDIUM_DISPLAY_NAME} пропущена. Установить позже в любой момент: /update indium",
+                                    classes="msg-sys",
+                                )
+                            )
+                            scroll.scroll_end(animate=False)
+                        except Exception:
+                            pass
+
+                self.push_screen(IndiumSetupModal(ram_gb), _after_ind_choice)
+                return
             if not self.cfg.vision_prompted and len(self.screen_stack) == 1:
                 already = await self.orchestrator.vision.is_installed(self.cfg)
                 if already:
@@ -2105,13 +2233,58 @@ class MimiTUIApp(App):
         if cmd == "/new":
             self._start_new_chat()
             return
+        if cmd in ("/indium", "/model"):
+            arg = parts[1].lower() if len(parts) >= 2 else ""
+            scroll = self.query_one("#chat-scroll", VerticalScroll)
+            if cmd == "/indium" and arg in ("", "install"):
+                if is_indium_installed_local():
+                    self.cfg.runtime_model = INDIUM_TAG
+                    self.cfg.model_display_name = INDIUM_DISPLAY_NAME
+                    save_config(self.cfg)
+                    self._restart_engine_bg()
+                    scroll.mount(Static(f"Активирована флагманская модель {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
+                    scroll.scroll_end(animate=False)
+                else:
+                    self._install_indium_bg()
+                return
+            if arg in ("indium", "indium2.5", "2.5"):
+                if not is_indium_installed_local():
+                    self._install_indium_bg()
+                    return
+                self.cfg.runtime_model = INDIUM_TAG
+                self.cfg.model_display_name = INDIUM_DISPLAY_NAME
+                save_config(self.cfg)
+                self._restart_engine_bg()
+                scroll.mount(Static(f"Модель переключена на {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+                return
+            if arg in ("graphite", "graphite2.3", "2.3"):
+                self.cfg.runtime_model = AUTHORIZED_TAG
+                self.cfg.model_display_name = MODEL_DISPLAY_NAME
+                save_config(self.cfg)
+                self._restart_engine_bg()
+                scroll.mount(Static(f"Модель переключена на {MODEL_DISPLAY_NAME}.", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+                return
+            ind_st = "установлена" if is_indium_installed_local() else f"не установлена (RAM: {get_system_ram_gb():.0f} ГБ · поставить: /update indium)"
+            scroll.mount(
+                Static(
+                    f"Активная модель: {self.engine.get_display_name(self.cfg)}\n"
+                    f"• /model graphite — {MODEL_DISPLAY_NAME} (лёгкая, ~1.2 ГБ)\n"
+                    f"• /model indium   — {INDIUM_DISPLAY_NAME} ({ind_st})",
+                    classes="msg-sys",
+                )
+            )
+            scroll.scroll_end(animate=False)
+            return
         if cmd == "/config" and not (len(parts) >= 4 and parts[1].lower() == "set"):
             prev_dev = self.cfg.compute_device
+            prev_mod = self.cfg.runtime_model
 
             def _after_cfg(saved: Optional[bool]) -> None:
                 if saved:
                     self._apply_theme_colors()
-                    if self.cfg.compute_device != prev_dev:
+                    if self.cfg.compute_device != prev_dev or self.cfg.runtime_model != prev_mod:
                         self._restart_engine_bg()
 
             self.push_screen(SettingsModal(self.cfg), _after_cfg)
@@ -2139,11 +2312,58 @@ class MimiTUIApp(App):
         self._handle_input(text)
 
     @work(exclusive=False)
+    async def _install_indium_bg(self) -> None:
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        status_bar = self.query_one("#status-line", Static)
+        ram_gb = get_system_ram_gb()
+        scroll.mount(
+            Static(
+                f"Запускаю загрузку и настройку {INDIUM_DISPLAY_NAME} (RAM: {ram_gb:.0f} ГБ · SSD-mmap + KV q8_0 + MTP)...",
+                classes="msg-sys",
+            )
+        )
+        scroll.scroll_end(animate=False)
+        status_bar.update(f"Установка {INDIUM_DISPLAY_NAME}...")
+
+        def _on_ind_status(msg: str) -> None:
+            try:
+                self.call_from_thread(status_bar.update, msg)
+            except Exception:
+                pass
+
+        try:
+            res = await asyncio.to_thread(
+                install_indium_weights_sync,
+                self.cfg.runtime_url,
+                _on_ind_status,
+                self.cfg.compute_device,
+            )
+            if res.get("ok"):
+                self.cfg.runtime_model = INDIUM_TAG
+                self.cfg.model_display_name = INDIUM_DISPLAY_NAME
+                self.cfg.indium_prompted = True
+                save_config(self.cfg)
+                self._apply_theme_colors()
+                scroll.mount(
+                    Static(
+                        f"{INDIUM_DISPLAY_NAME} ({res.get('tier', '')}) установлена и активирована (100% офлайн)!\n"
+                        "Переключение между моделями: /model graphite или /model indium.",
+                        classes="msg-sys",
+                    )
+                )
+            else:
+                scroll.mount(Static(f"Ошибка установки {INDIUM_DISPLAY_NAME}: {res.get('error')}", classes="msg-err"))
+            scroll.scroll_end(animate=False)
+        finally:
+            status_bar.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
+
+    @work(exclusive=False)
     async def _restart_engine_bg(self) -> None:
         sb = self.query_one("#status-line", Static)
-        sb.update(f"Переключение движка на {self.cfg.compute_device.upper()}...")
+        sb.update(f"Переключение движка ({self.cfg.model_display_name} · {self.cfg.compute_device.upper()})...")
         try:
-            await asyncio.to_thread(restart_engine_for_device, self.cfg.runtime_url, self.cfg.compute_device)
+            await asyncio.to_thread(restart_engine_for_device, self.cfg.runtime_url, self.cfg.compute_device, self.cfg.runtime_model)
+            self._apply_theme_colors()
         finally:
             sb.update("/ — команды  ·  $ — скиллы  ·  Ctrl+C — выход")
 
@@ -2248,6 +2468,9 @@ class MimiTUIApp(App):
             self.push_screen(SwarmChatModal(self.swarm_board))
             return
         if cmd == "/update":
+            if len(parts) >= 2 and parts[1].lower() in ("indium", "indium2.5", "2.5"):
+                self._install_indium_bg()
+                return
             scroll.mount(Static("Проверка обновлений и встроенной модели MimiAI Graphite 2.3...", classes="msg-sys"))
             scroll.scroll_end(animate=False)
             sb = self.query_one("#status-line", Static)
@@ -2271,6 +2494,17 @@ class MimiTUIApp(App):
                 if res.get("removed"):
                     lines.append("- Удалено: " + ", ".join(res["removed"][:10]))
                 scroll.mount(Static("\n".join(lines), classes="msg-sys"))
+                # On 16GB+ RAM machines, offer optional MimiAI Indium 2.5 right inside /update!
+                if is_indium_eligible() and not is_indium_installed_local():
+                    ram_gb = get_system_ram_gb()
+
+                    def _after_upd_ind(choice: Optional[str]) -> None:
+                        self.cfg.indium_prompted = True
+                        save_config(self.cfg)
+                        if choice == "install":
+                            self._install_indium_bg()
+
+                    self.push_screen(IndiumSetupModal(ram_gb), _after_upd_ind)
             else:
                 scroll.mount(Static(f"Ошибка обновления: {res.get('error')}", classes="msg-err"))
             scroll.scroll_end(animate=False)
