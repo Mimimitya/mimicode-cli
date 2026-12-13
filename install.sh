@@ -115,12 +115,12 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   done
 fi
 
-echo "[3/3] Installing built-in MimiAI Engine and MimiAI Graphite 2.3 (offline-ready)..."
+echo "[3/3] Installing MimiAI Graphite 2.3..."
 "$TARGET_PY" -c "
 from mimicode._rt_codec import ensure_graphite_weights_sync
 res = ensure_graphite_weights_sync(on_status=lambda s: print('     ', s, flush=True))
 if res.get('ok'):
-    print('      MimiAI Graphite 2.3 ready (100% offline)!')
+    print('      Установлена модель MimiAI Graphite 2.3.')
 else:
     print('      Warning:', res.get('error'))
 "
@@ -129,7 +129,7 @@ IND_RAM="$("$TARGET_PY" -c "from mimicode._rt_codec import is_indium_eligible, i
 if [ "$IND_RAM" != "0" ] && [ -n "$IND_RAM" ]; then
   WANT_IND="n"
   if [ -r /dev/tty ]; then
-    printf "Detected %s GB RAM! Install optional flagship MimiAI Indium 2.5 (SSD-mmap + KV q8_0 + MTP)? [y/N]: " "$IND_RAM" > /dev/tty
+    printf "Install optional MimiAI Indium 2.5? [y/N]: " > /dev/tty
     read -r WANT_IND < /dev/tty || WANT_IND="n"
   fi
   case "$WANT_IND" in
@@ -140,13 +140,13 @@ from mimicode.config import load_config, save_config
 res = install_indium_weights_sync(on_status=lambda s: print('     ', s, flush=True))
 if res.get('ok'):
     c = load_config(); c.runtime_model = INDIUM_TAG; c.model_display_name = INDIUM_DISPLAY_NAME; c.indium_prompted = True; save_config(c)
-    print('      MimiAI Indium 2.5 ready and activated!')
+    print('      Установлена модель MimiAI Indium 2.5.')
 else:
     print('      Warning:', res.get('error'))
 "
       ;;
     *)
-      echo "      Skipped MimiAI Indium 2.5 (install later anytime via /update indium)."
+      echo "      Skipped MimiAI Indium 2.5."
       ;;
   esac
 fi
@@ -155,7 +155,7 @@ VIS_OK="$("$TARGET_PY" -c "from mimicode._rt_codec import is_vision_installed_lo
 if [ "$VIS_OK" != "1" ]; then
   WANT_VIS="n"
   if [ -r /dev/tty ]; then
-    printf "Install optional MimiAI Vision 1-o (3D/UI visual checks & \$computer, ~2.8 GB)? [y/N]: " > /dev/tty
+    printf "Install optional MimiAI Vision 1-o? [y/N]: " > /dev/tty
     read -r WANT_VIS < /dev/tty || WANT_VIS="n"
   fi
   case "$WANT_VIS" in
@@ -163,11 +163,11 @@ if [ "$VIS_OK" != "1" ]; then
       "$TARGET_PY" -c "
 from mimicode._rt_codec import install_vision_weights_sync
 res = install_vision_weights_sync(on_status=lambda s: print('     ', s, flush=True))
-print('      MimiAI Vision 1-o ready.' if res.get('ok') else f'      Warning: {res.get(\"error\")}')
+print('      Установлена модель MimiAI Vision 1-o.' if res.get('ok') else f'      Warning: {res.get(\"error\")}')
 "
       ;;
     *)
-      echo "      Skipped MimiAI Vision 1-o (memory saved; install later via /vision install)."
+      echo "      Skipped MimiAI Vision 1-o."
       ;;
   esac
 fi

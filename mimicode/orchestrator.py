@@ -5,6 +5,7 @@ import json
 import random
 import re
 import time
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from . import MODEL_DISPLAY_NAME
@@ -206,6 +207,7 @@ class AgentOrchestrator:
         extra_system: Optional[str] = None,
         swarm_board: Any = None,
         swarm_agent: Any = None,
+        attached_images: Optional[List[str]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         t_start = time.perf_counter()
         clean = user_message.strip()
@@ -283,7 +285,38 @@ class AgentOrchestrator:
                     messages.append({"role": h.get("role", "user"), "content": c[:500]})
             else:
                 messages.extend(prior_history)
-        messages.append({"role": "user", "content": clean})
+        user_content = clean
+        if attached_images:
+            img_notes: List[str] = []
+            vision_ready = cfg.vision_enabled and await self.vision.is_installed(cfg)
+            for img_path in attached_images:
+                if vision_ready:
+                    yield {"event": "tool_start", "tool": "vision_analyze", "label": f"MimiAI Vision 1-o ({Path(img_path).name})"}
+                    vres = await self.vision.analyze(
+                        cfg,
+                        target=img_path,
+                        prompt=f"Пользователь прикрепил это изображение к запросу: «{clean}». Подробно опиши всё важное на изображении, текст, элементы интерфейса, ошибки или детали.",
+                        browser_engine=self.browser,
+                    )
+                    ok = bool(vres.get("ok", False))
+                    yield {
+                        "event": "tool_result",
+                        "tool": "vision_analyze",
+                        "ok": ok,
+                        "summary": Path(img_path).name if ok else str(vres.get("error")),
+                    }
+                    if ok:
+                        img_notes.append(f"[ПРИКРЕПЛЁННОЕ ИЗОБРАЖЕНИЕ: {img_path}]\n[Анализ MimiAI Vision 1-o]:\n{vres.get('analysis')}")
+                    else:
+                        img_notes.append(f"[ПРИКРЕПЛЁННОЕ ИЗОБРАЖЕНИЕ: {img_path}] (ошибка анализа: {vres.get('error')})")
+                else:
+                    img_notes.append(
+                        f"[ПРИКРЕПЛЁННОЕ ИЗОБРАЖЕНИЕ: {img_path}]\n"
+                        "[MimiAI Vision 1-o не установлена — путь к файлу сохранён на диске; для автоматического распознавания изображений пользователь может установить /vision install]"
+                    )
+            user_content = f"{clean}\n\n" + "\n\n".join(img_notes)
+
+        messages.append({"role": "user", "content": user_content})
 
         final_comment: Optional[str] = None
         all_modified: List[Dict[str, str]] = []

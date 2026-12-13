@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Continue"
+﻿$ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 
 try {
@@ -134,12 +134,12 @@ foreach ($dir in @($venvScripts, $scriptsDir, $userScriptsDir)) {
 }
 
 # [3/3] Install native built-in MimiAI Engine (~35 MB) + MimiAI Graphite 2.3 (~1.2 GB, resumable, 100% offline)
-Write-Host "[3/3] Installing built-in MimiAI Engine and MimiAI Graphite 2.3 (offline-ready)..."
+Write-Host "[3/3] Installing MimiAI Graphite 2.3..."
 & $targetPy -c "
 from mimicode._rt_codec import ensure_graphite_weights_sync, is_vision_installed_local
 res = ensure_graphite_weights_sync(on_status=lambda s: print('     ', s, flush=True))
 if res.get('ok'):
-    print('      MimiAI Graphite 2.3 ready (100% offline)!')
+    print('      Установлена модель MimiAI Graphite 2.3.')
 else:
     print('      Warning:', res.get('error'))
 "
@@ -148,7 +148,7 @@ $indEligible = & $targetPy -c "from mimicode._rt_codec import is_indium_eligible
 if ($indEligible -and ($indEligible -ne "0")) {
     $wantIndium = ""
     try {
-        $wantIndium = Read-Host "Detected ${indEligible} GB RAM! Install optional flagship MimiAI Indium 2.5 (SSD-mmap + KV q8_0 + MTP)? [y/N]"
+        $wantIndium = Read-Host "Install optional MimiAI Indium 2.5? [y/N]"
     } catch {}
     if ($wantIndium -match "^[yYdD]") {
         & $targetPy -c "
@@ -157,12 +157,12 @@ from mimicode.config import load_config, save_config
 res = install_indium_weights_sync(on_status=lambda s: print('     ', s, flush=True))
 if res.get('ok'):
     c = load_config(); c.runtime_model = INDIUM_TAG; c.model_display_name = INDIUM_DISPLAY_NAME; c.indium_prompted = True; save_config(c)
-    print('      MimiAI Indium 2.5 ready and activated!')
+    print('      Установлена модель MimiAI Indium 2.5.')
 else:
     print('      Warning:', res.get('error'))
 "
     } else {
-        Write-Host "      Skipped MimiAI Indium 2.5 (install later anytime via /update indium)."
+        Write-Host "      Skipped MimiAI Indium 2.5."
     }
 }
 
@@ -170,16 +170,16 @@ $visInstalled = & $targetPy -c "from mimicode._rt_codec import is_vision_install
 if ($visInstalled -ne "1") {
     $wantVision = ""
     try {
-        $wantVision = Read-Host "Install optional MimiAI Vision 1-o (3D/UI visual checks & `$computer, ~2.8 GB)? [y/N]"
+        $wantVision = Read-Host "Install optional MimiAI Vision 1-o? [y/N]"
     } catch {}
     if ($wantVision -match "^[yYdD]") {
         & $targetPy -c "
 from mimicode._rt_codec import install_vision_weights_sync
 res = install_vision_weights_sync(on_status=lambda s: print('     ', s, flush=True))
-print('      MimiAI Vision 1-o ready.' if res.get('ok') else f'      Warning: {res.get(\"error\")}')
+print('      Установлена модель MimiAI Vision 1-o.' if res.get('ok') else f'      Warning: {res.get(\"error\")}')
 "
     } else {
-        Write-Host "      Skipped MimiAI Vision 1-o (memory saved; install later via /vision install)."
+        Write-Host "      Skipped MimiAI Vision 1-o."
     }
 }
 

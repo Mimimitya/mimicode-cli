@@ -124,9 +124,9 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
                 "error": f"Код актуален ({check.get('local_sha') or __version__}), но встроенная модель не установилась: {w_res.get('error')}",
             }
         weights_note = (
-            " Встроенная модель MimiAI Graphite 2.3 установлена и готова к офлайн-работе."
+            " Установлена модель MimiAI Graphite 2.3."
             if not w_res.get("already_installed")
-            else " Встроенная модель MimiAI Graphite 2.3 на месте (офлайн готова)."
+            else " Установлена модель MimiAI Graphite 2.3."
         )
         return {
             "ok": True,
@@ -179,9 +179,9 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
             cfg = load_config()
             w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status, cfg.compute_device)
             if not w_res.get("ok"):
-                w_note = f" (Внимание: модель не установилась — {w_res.get('error')})"
+                w_note = f" (модель не установилась: {w_res.get('error')})"
             elif not w_res.get("already_installed"):
-                w_note = " + установлена встроенная модель MimiAI Graphite 2.3 (офлайн готова)."
+                w_note = " Установлена модель MimiAI Graphite 2.3."
             else:
                 w_note = ""
             return {
@@ -193,7 +193,7 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
                 "added": added,
                 "modified": modified,
                 "removed": removed,
-                "message": f"Обновлено до {check['remote_sha']} (+{len(added)} / ~{len(modified)} / -{len(removed)} файлов){w_note}",
+                "message": f"Обновлено до версии ({check['remote_sha']}).{w_note}",
             }
         except Exception as exc:
             return {"ok": False, "error": f"Ошибка git-обновления: {exc}"}
@@ -258,9 +258,9 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
         cfg = load_config()
         w_res = await asyncio.to_thread(_ensure_graphite_fresh, cfg.runtime_url, on_status, cfg.compute_device)
         if not w_res.get("ok"):
-            w_note = f" (Внимание: модель не установилась — {w_res.get('error')})"
+            w_note = f" (модель не установилась: {w_res.get('error')})"
         elif not w_res.get("already_installed"):
-            w_note = " + установлена встроенная модель MimiAI Graphite 2.3 (офлайн готова)."
+            w_note = " Установлена модель MimiAI Graphite 2.3."
         else:
             w_note = ""
         return {
@@ -272,7 +272,7 @@ async def apply_incremental_update(on_status: Any = None) -> Dict[str, Any]:
             "added": added,
             "modified": modified,
             "removed": removed,
-            "message": f"Обновлено до {check['remote_sha']} (+{len(added)} / ~{len(modified)} / -{len(removed)} файлов){w_note}",
+            "message": f"Обновлено до версии ({check['remote_sha']}).{w_note}",
         }
     except Exception as exc:
         return {"ok": False, "error": f"Ошибка дельта-обновления: {exc}"}

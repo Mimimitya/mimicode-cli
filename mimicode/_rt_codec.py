@@ -309,7 +309,7 @@ def _ensure_windows_vc_dlls(eng_dir: Path, on_status: Optional[Callable[[str], N
         return
     # 2. Fetch lightweight official PyPI msvc-runtime wheel (~1.5 MB) and unpack DLLs right next to mimiai-engine.exe
     if on_status:
-        on_status("Установка системных библиотек C++ (MSVCP140.dll, без админ-прав)...")
+        on_status("Установка системных библиотек...")
     arch = platform.machine().lower()
     want_tag = "win_arm64" if ("arm" in arch or "aarch64" in arch) else "win_amd64"
     try:
@@ -366,7 +366,7 @@ def install_engine_binary_sync(
 
     tmp_arc = Path(tempfile.gettempdir()) / f"mimi_eng_pkg{ext}"
     if on_status:
-        on_status("Загрузка движка MimiAI Engine (~35 МБ)...")
+        on_status("Загрузка MimiAI Engine...")
     ok, err = _download_resumable(url, tmp_arc, "Загрузка MimiAI Engine", min_bytes=2_000_000, on_status=on_status)
     if not ok:
         return None, f"Не удалось загрузить MimiAI Engine: {err}"
@@ -647,30 +647,30 @@ def install_indium_weights_sync(
         ok, err = _download_resumable(
             u1,
             p1,
-            f"Загрузка {INDIUM_DISPLAY_NAME} (часть 1/2 · {tier_label})",
+            f"Загрузка {INDIUM_DISPLAY_NAME} 1/2",
             min_bytes=8_000_000_000,
             on_status=on_status,
         )
         if not ok:
-            return {"ok": False, "error": f"Не удалось загрузить {INDIUM_DISPLAY_NAME} (часть 1/2): {err}"}
+            return {"ok": False, "error": f"Не удалось загрузить {INDIUM_DISPLAY_NAME}: {err}"}
 
     if not (p2.exists() and p2.stat().st_size > 8_000_000_000):
         ok, err = _download_resumable(
             u2,
             p2,
-            f"Загрузка {INDIUM_DISPLAY_NAME} (часть 2/2 · SSD-таблица)",
+            f"Загрузка {INDIUM_DISPLAY_NAME} 2/2",
             min_bytes=8_000_000_000,
             on_status=on_status,
         )
         if not ok:
-            return {"ok": False, "error": f"Не удалось загрузить {INDIUM_DISPLAY_NAME} (часть 2/2): {err}"}
+            return {"ok": False, "error": f"Не удалось загрузить {INDIUM_DISPLAY_NAME}: {err}"}
 
     # Restart local engine on Indium 2.5 immediately
     port = _extract_port(runtime_url, 11439)
     stop_engine_process(port)
     time.sleep(0.4)
     if on_status:
-        on_status(f"Запуск {INDIUM_DISPLAY_NAME} (SSD-mmap + KV q8_0 + MTP)...")
+        on_status(f"Запуск {INDIUM_DISPLAY_NAME}...")
     ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device=compute_device, indium_mode=True)
     if not ok and compute_device != "cpu":
         ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device="cpu", indium_mode=True)
@@ -734,7 +734,7 @@ def ensure_graphite_weights_sync(
             pass
 
     if on_status and not is_engine_online(runtime_url):
-        on_status("Запуск встроенного движка MimiAI Graphite 2.3...")
+        on_status("Запуск MimiAI Graphite 2.3...")
 
     ok, err = _launch_engine_proc(eng, mod, port=port, alias=AUTHORIZED_TAG, compute_device=compute_device, ctx_size=8192)
     if not ok and compute_device != "cpu":

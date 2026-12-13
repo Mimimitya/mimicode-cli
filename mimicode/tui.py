@@ -231,14 +231,89 @@ def read_text_from_clipboard() -> str:
     return ""
 
 
+def read_image_from_clipboard() -> Optional[Tuple[Path, int, int]]:
+    """
+    Checks the OS clipboard for an image (screenshot or copied image file).
+    If present, saves it as PNG in ~/.mimicode/attachments/ and returns (path, width, height).
+    """
+    attach_dir = Path.home() / ".mimicode" / "attachments"
+    attach_dir.mkdir(parents=True, exist_ok=True)
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+
+    # 1. Pillow ImageGrab (Windows & macOS — supports screenshots AND copied image files)
+    try:
+        from PIL import Image, ImageGrab  # type: ignore
+
+        clip = ImageGrab.grabclipboard()
+        if isinstance(clip, Image.Image):
+            out = attach_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}_{int((time.time() % 1) * 1000):03d}.png"
+            clip.save(out, format="PNG")
+            return out, clip.width, clip.height
+        if isinstance(clip, list):
+            for item in clip:
+                p = Path(str(item))
+                if p.exists() and p.is_file() and p.suffix.lower() in img_exts:
+                    with Image.open(p) as im:
+                        out = attach_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}_{p.stem[:20]}.png"
+                        im.save(out, format="PNG")
+                        return out, im.width, im.height
+    except Exception:
+        pass
+
+    # 2. Windows PowerShell fallback (if Pillow is unavailable)
+    if os.name == "nt":
+        try:
+            out = attach_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}.png"
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { "
+                "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+                f"$img.Save('{str(out)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+                "Write-Output ($img.Width.ToString() + 'x' + $img.Height.ToString()) }"
+            )
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=4, check=False)
+            dims = (res.stdout or "").strip()
+            if dims and "x" in dims and out.exists() and out.stat().st_size > 0:
+                w_s, h_s = dims.split("x", 1)
+                return out, int(w_s), int(h_s)
+        except Exception:
+            pass
+
+    # 3. Linux Wayland / X11 fallback
+    if sys.platform.startswith("linux"):
+        for cmd in (["wl-paste", "-t", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+            if shutil.which(cmd[0]):
+                try:
+                    res = subprocess.run(cmd, capture_output=True, timeout=3, check=False)
+                    if res.returncode == 0 and res.stdout and res.stdout.startswith(b"\x89PNG"):
+                        out = attach_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}.png"
+                        out.write_bytes(res.stdout)
+                        return out, 0, 0
+                except Exception:
+                    pass
+    return None
+
+
 class ChatTextArea(TextArea):
-    """Multi-line prompt box where Enter submits, Shift+Enter adds a newline, and Ctrl+V pastes FULL text."""
+    """Multi-line prompt box where Enter submits, Shift+Enter adds a newline, and Ctrl+V pastes text OR images."""
 
     class Submitted(events.Message):
         def __init__(self, control: "ChatTextArea", value: str) -> None:
             super().__init__()
             self._control = control
             self.value = value
+
+        @property
+        def control(self) -> "ChatTextArea":
+            return self._control
+
+    class ImagePasted(events.Message):
+        def __init__(self, control: "ChatTextArea", path: Path, width: int, height: int) -> None:
+            super().__init__()
+            self._control = control
+            self.path = path
+            self.width = width
+            self.height = height
 
         @property
         def control(self) -> "ChatTextArea":
@@ -252,6 +327,13 @@ class ChatTextArea(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         if event.key == "ctrl+v":
+            img = read_image_from_clipboard()
+            if img is not None:
+                p, w, h = img
+                self.post_message(self.ImagePasted(self, p, w, h))
+                event.stop()
+                event.prevent_default()
+                return
             clip = read_text_from_clipboard()
             if clip:
                 self.insert(clip)
@@ -1320,15 +1402,14 @@ class VisionSetupModal(ModalScreen[Optional[str]]):
         with Vertical(id="vis-box"):
             yield Static(f"Установить {VISION_DISPLAY_NAME}?", id="vis-title")
             yield Static(
-                f"{VISION_DISPLAY_NAME} — встроенная визуальная модель (~3.3 ГБ).\n"
-                "Используется для проверки кривости 3D-моделей и интерфейсов, "
-                "работы скилла $computer и ручного анализа по команде /vision.\n\n"
-                "Если нужно сэкономить память/диск — откажитесь (позже можно установить через /vision install).",
+                f"{VISION_DISPLAY_NAME} используется для анализа изображений, "
+                "прикреплённых по Ctrl+V, проверки 3D-моделей, интерфейсов и $computer.\n\n"
+                "Можно установить позже командой /vision install.",
                 id="vis-desc",
             )
             with Horizontal(id="vis-actions"):
                 yield Button(f"Установить {VISION_DISPLAY_NAME}", id="vis-install")
-                yield Button("Пропустить (сэкономить память)", id="vis-skip")
+                yield Button("Пропустить", id="vis-skip")
 
     def action_skip(self) -> None:
         self.dismiss("skip")
@@ -1390,22 +1471,17 @@ class IndiumSetupModal(ModalScreen[Optional[str]]):
         self.ram_gb = ram_gb
 
     def compose(self) -> ComposeResult:
-        tier = "Pro 32GB+ (~29.8 ГБ на SSD)" if self.ram_gb >= 30.0 else "Adaptive 16GB+ (~26.7 ГБ на SSD)"
         with Vertical(id="ind-box"):
-            yield Static(f"Доступна новая флагманская модель {INDIUM_DISPLAY_NAME}!", id="ind-title")
+            yield Static(f"Доступна новая модель {INDIUM_DISPLAY_NAME}", id="ind-title")
             yield Static(
-                f"На вашем компьютере обнаружено {self.ram_gb:.0f} ГБ RAM — система подходит для {INDIUM_DISPLAY_NAME}.\n"
-                f"Профиль: {tier}.\n\n"
-                "Встроенные оптимизации MimiAI Engine:\n"
-                "• SSD/RAM mmap-выгрузка большой N-gram таблицы (экономия 12+ ГБ VRAM)\n"
-                "• 8-bit KV-кэш (q8_0) + Flash Attention (до 65K контекста)\n"
-                "• Speculative Decoding (MTP depth 2) для ускорения генерации\n\n"
-                "Установить сейчас или остаться на лёгкой MimiAI Graphite 2.3? (Позже: /update indium)",
+                f"Ваш компьютер подходит для установки {INDIUM_DISPLAY_NAME}.\n\n"
+                "Установить сейчас или остаться на MimiAI Graphite 2.3?\n"
+                "Позже можно установить командой /update indium или через /model.",
                 id="ind-desc",
             )
             with Horizontal(id="ind-actions"):
                 yield Button(f"Установить {INDIUM_DISPLAY_NAME}", id="ind-install")
-                yield Button("Остаться на Graphite 2.3", id="ind-skip")
+                yield Button("Пропустить", id="ind-skip")
 
     def action_skip(self) -> None:
         self.dismiss("skip")
@@ -1606,6 +1682,17 @@ class MimiTUIApp(App):
         background: #1B1B24;
         color: #E4E4E7;
     }
+    #attach-banner {
+        display: none;
+        height: auto;
+        background: #141B24;
+        color: #93C5FD;
+        padding: 0 2;
+        margin: 0 2;
+    }
+    #attach-banner.visible {
+        display: block;
+    }
     #input-bar {
         height: auto;
         background: #0B0B0D;
@@ -1681,6 +1768,7 @@ class MimiTUIApp(App):
         self.voice = VoiceDictationEngine()
         self._voice_transcribing = False
         self._voice_timer = None
+        self._attached_images: List[Tuple[Path, int, int]] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="top-header"):
@@ -1689,6 +1777,7 @@ class MimiTUIApp(App):
         yield VerticalScroll(id="chat-scroll")
         yield OptionList(id="cmd-popup")
         yield Static("", id="voice-banner")
+        yield Static("", id="attach-banner")
         with Vertical(id="input-bar"):
             yield ChatTextArea(
                 "",
@@ -1706,12 +1795,10 @@ class MimiTUIApp(App):
 
     def _meta_text(self) -> str:
         mode = "Авто" if self.cfg.permission_mode == "FULL_PERMISSION" else "Подтверждать"
-        dev_map = {"auto": "Авто", "gpu": "GPU", "cpu": "RAM"}
-        dev = dev_map.get(self.cfg.compute_device, "Авто")
         label = self.engine.get_display_name(self.cfg)
         loc = f"REMOTE: {self.tools.remote.label}" if self.tools.remote is not None else f"Папка: {self.cfg.workspace_path}"
         sw = f"  ·  SWARM ({len(self.swarm_board.agents)})" if self.swarm_board.session_active else ""
-        return f"{label} ({dev})  ·  {loc}  ·  Файлы: {mode}{sw}"
+        return f"{label}  ·  {loc}  ·  Файлы: {mode}{sw}"
 
     def _apply_theme_colors(self) -> None:
         accent = THEME_ACCENT_HEX.get(self.cfg.theme, "#FFFFFF")
@@ -1797,7 +1884,7 @@ class MimiTUIApp(App):
     async def _install_vision_bg(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         status_bar = self.query_one("#status-line", Static)
-        scroll.mount(Static(f"Загружаю встроенную модель {VISION_DISPLAY_NAME} (~2.8 ГБ)...", classes="msg-sys"))
+        scroll.mount(Static(f"Запускаю загрузку {VISION_DISPLAY_NAME}...", classes="msg-sys"))
         scroll.scroll_end(animate=False)
         status_bar.update(f"Установка {VISION_DISPLAY_NAME}...")
 
@@ -1813,13 +1900,7 @@ class MimiTUIApp(App):
                 self.cfg.vision_enabled = True
                 self.cfg.vision_prompted = True
                 save_config(self.cfg)
-                scroll.mount(
-                    Static(
-                        f"{VISION_DISPLAY_NAME} установлена и готова! "
-                        "Используйте /vision <цель> или позвольте агенту вызывать её автоматически.",
-                        classes="msg-sys",
-                    )
-                )
+                scroll.mount(Static(f"Установлена модель {VISION_DISPLAY_NAME}.", classes="msg-sys"))
             else:
                 scroll.mount(Static(f"Ошибка установки {VISION_DISPLAY_NAME}: {res.get('error')}", classes="msg-err"))
             scroll.scroll_end(animate=False)
@@ -1932,6 +2013,9 @@ class MimiTUIApp(App):
                 pass
             return
         if not self._busy:
+            if self._attached_images:
+                self._attached_images.clear()
+                self._refresh_attach_banner()
             return
         self.workers.cancel_group(self, "agent")
         self.workers.cancel_group(self, "swarm")
@@ -2223,6 +2307,27 @@ class MimiTUIApp(App):
             event.stop()
             event.prevent_default()
 
+    def _refresh_attach_banner(self) -> None:
+        try:
+            banner = self.query_one("#attach-banner", Static)
+            if not self._attached_images:
+                banner.remove_class("visible")
+                banner.update("")
+                return
+            items = []
+            for p, w, h in self._attached_images:
+                dim = f" {w}×{h}" if w and h else ""
+                items.append(f"{p.name}{dim}")
+            banner.update("Изображения: " + ", ".join(items) + "  ·  Esc — убрать")
+            banner.add_class("visible")
+        except Exception:
+            pass
+
+    @on(ChatTextArea.ImagePasted, "#prompt-input")
+    def _on_image_pasted(self, event: ChatTextArea.ImagePasted) -> None:
+        self._attached_images.append((event.path, event.width, event.height))
+        self._refresh_attach_banner()
+
     @on(ChatTextArea.Submitted, "#prompt-input")
     def _on_submit(self, event: ChatTextArea.Submitted) -> None:
         popup = self.query_one("#cmd-popup", OptionList)
@@ -2241,9 +2346,15 @@ class MimiTUIApp(App):
         popup.remove_class("visible")
         popup.clear_options()
         self._ac_tokens = []
-        if not text or self._busy:
+        if (not text and not self._attached_images) or self._busy:
             return
         event.control.text = ""
+        pending_images = [str(p) for p, _, _ in self._attached_images]
+        if self._attached_images:
+            self._attached_images.clear()
+            self._refresh_attach_banner()
+        if not text and pending_images:
+            text = "Проанализируй прикреплённое изображение."
 
         # Handle modal commands directly on UI thread (never inside an exclusive worker!)
         parts = text.split()
@@ -2402,19 +2513,13 @@ class MimiTUIApp(App):
             self._continue_swarm_task(text)
             return
 
-        self._handle_input(text)
+        self._handle_input(text, pending_images)
 
     @work(exclusive=False)
     async def _install_indium_bg(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         status_bar = self.query_one("#status-line", Static)
-        ram_gb = get_system_ram_gb()
-        scroll.mount(
-            Static(
-                f"Запускаю загрузку и настройку {INDIUM_DISPLAY_NAME} (RAM: {ram_gb:.0f} ГБ · SSD-mmap + KV q8_0 + MTP)...",
-                classes="msg-sys",
-            )
-        )
+        scroll.mount(Static(f"Запускаю загрузку {INDIUM_DISPLAY_NAME}...", classes="msg-sys"))
         scroll.scroll_end(animate=False)
         status_bar.update(f"Установка {INDIUM_DISPLAY_NAME}...")
 
@@ -2437,13 +2542,7 @@ class MimiTUIApp(App):
                 self.cfg.indium_prompted = True
                 save_config(self.cfg)
                 self._apply_theme_colors()
-                scroll.mount(
-                    Static(
-                        f"{INDIUM_DISPLAY_NAME} ({res.get('tier', '')}) установлена и активирована (100% офлайн)!\n"
-                        "Переключение между моделями: /model graphite или /model indium.",
-                        classes="msg-sys",
-                    )
-                )
+                scroll.mount(Static(f"Установлена модель {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
             else:
                 scroll.mount(Static(f"Ошибка установки {INDIUM_DISPLAY_NAME}: {res.get('error')}", classes="msg-err"))
             scroll.scroll_end(animate=False)
@@ -2453,7 +2552,7 @@ class MimiTUIApp(App):
     @work(exclusive=False)
     async def _restart_engine_bg(self) -> None:
         sb = self.query_one("#status-line", Static)
-        sb.update(f"Переключение движка ({self.cfg.model_display_name} · {self.cfg.compute_device.upper()})...")
+        sb.update(f"Запуск {self.cfg.model_display_name}...")
         try:
             await asyncio.to_thread(restart_engine_for_device, self.cfg.runtime_url, self.cfg.compute_device, self.cfg.runtime_model)
             self._apply_theme_colors()
@@ -2540,7 +2639,7 @@ class MimiTUIApp(App):
             self.query_one("#prompt-input", ChatTextArea).focus()
 
     @work(group="agent", exclusive=True)
-    async def _handle_input(self, line: str) -> None:
+    async def _handle_input(self, line: str, attached_images: Optional[List[str]] = None) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         parts = line.split()
         cmd = parts[0].lower()
@@ -2564,7 +2663,7 @@ class MimiTUIApp(App):
             if len(parts) >= 2 and parts[1].lower() in ("indium", "indium2.5", "2.5"):
                 self._install_indium_bg()
                 return
-            scroll.mount(Static("Проверка обновлений и встроенной модели MimiAI Graphite 2.3...", classes="msg-sys"))
+            scroll.mount(Static("Проверка обновлений...", classes="msg-sys"))
             scroll.scroll_end(animate=False)
             sb = self.query_one("#status-line", Static)
 
@@ -2727,13 +2826,16 @@ class MimiTUIApp(App):
         if self.active_chat is None:
             self.active_chat = self.chat_store.create(self.cfg.workspace_path)
         prior_history = self.chat_store.build_prior_history(self.active_chat.id)
-        self.chat_store.append_message(self.active_chat.id, {"role": "user", "text": line, "ts": time.time()})
+        img_prefix = ""
+        if attached_images:
+            img_prefix = " ".join(f"[Изображение: {Path(p).name}]" for p in attached_images) + " "
+        self.chat_store.append_message(self.active_chat.id, {"role": "user", "text": f"{img_prefix}{line}", "ts": time.time()})
 
         self._busy = True
         status_bar = self.query_one("#status-line", Static)
         active_label = self.engine.get_display_name(self.cfg)
         status_bar.update(f"{active_label} думает...  ·  Esc — остановить")
-        scroll.mount(Static(f"Вы: {line}", classes="msg-user"))
+        scroll.mount(Static(f"Вы: {img_prefix}{line}", classes="msg-user"))
         scroll.mount(Static(active_label, classes="msg-asst-head"))
         scroll.scroll_end(animate=False)
 
@@ -2744,7 +2846,12 @@ class MimiTUIApp(App):
         recorded_elapsed = 0.0
 
         try:
-            async for ev in self.orchestrator.run_stream(self.cfg, line, prior_history=prior_history):
+            async for ev in self.orchestrator.run_stream(
+                self.cfg,
+                line,
+                prior_history=prior_history,
+                attached_images=attached_images,
+            ):
                 etype = ev.get("event")
                 if etype == "plan_done" and self.cfg.show_plan:
                     pt = (ev.get("plan") or "").strip()
