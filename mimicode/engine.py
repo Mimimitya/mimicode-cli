@@ -95,12 +95,17 @@ class GraphiteEngine:
         self._resolved_tag: Optional[str] = None
         self.is_authentic: bool = True
 
-    @staticmethod
-    def is_local_mode() -> bool:
-        return _resolve_cloud_runtime() is None
+    def _effective_cloud_runtime(self, cfg: Optional[CLIConfig] = None) -> Optional[Tuple[str, str, str]]:
+        """When user explicitly selects MimiAI Indium 2.5 (installed locally), ALWAYS run the real local 35B engine."""
+        if cfg is not None and self.is_indium_active(cfg):
+            return None
+        return _resolve_cloud_runtime()
+
+    def is_local_mode(self, cfg: Optional[CLIConfig] = None) -> bool:
+        return self._effective_cloud_runtime(cfg) is None
 
     def get_display_name(self, cfg: CLIConfig) -> str:
-        if _resolve_cloud_runtime():
+        if self._effective_cloud_runtime(cfg):
             return display_name_for_tag(cfg.runtime_model) if is_authorized_tag(cfg.runtime_model) else MODEL_DISPLAY_NAME
         if not self.is_authentic or not is_authorized_tag(cfg.runtime_model):
             return FALLBACK_LABEL
@@ -166,7 +171,7 @@ class GraphiteEngine:
         return chosen, None
 
     async def check_health(self, cfg: CLIConfig) -> Dict[str, Any]:
-        cloud = _resolve_cloud_runtime()
+        cloud = self._effective_cloud_runtime(cfg)
         if cloud:
             self.is_authentic = True
             lbl = self.get_display_name(cfg)
@@ -202,9 +207,7 @@ class GraphiteEngine:
 
     async def warmup_model(self, cfg: CLIConfig) -> bool:
         """Starts built-in mimiai-engine in background so active model is warm in GPU/RAM (100% offline once installed)."""
-        if _resolve_cloud_runtime():
-            return True
-        if await asyncio.to_thread(is_engine_online, cfg.runtime_url):
+        if self._effective_cloud_runtime(cfg):
             return True
         return await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device, 35.0, cfg.runtime_model)
 
@@ -280,7 +283,7 @@ class GraphiteEngine:
         cfg: CLIConfig,
         messages: List[Dict[str, str]],
     ) -> AsyncGenerator[StreamChunk, None]:
-        cloud = _resolve_cloud_runtime()
+        cloud = self._effective_cloud_runtime(cfg)
         if cloud:
             base_url, api_key, model_id = cloud
             payload = {
@@ -303,19 +306,21 @@ class GraphiteEngine:
         base_url = cfg.runtime_url.rstrip("/")
         is_indium = self.is_indium_active(cfg) or (tag or "").lower().startswith(INDIUM_TAG)
         if is_indium:
-            # Indium 2.5 optimizations: non-thinking fast mode + presence_penalty 1.5 to prevent repetition loops
+            # Indium 2.5 coding/agentic profile: concise reasoning in reasoning_content (budget 384),
+            # NO harsh presence_penalty (which breaks repeated syntax/JSON/HTML/markers), generous max_tokens.
+            eff_temp = max(0.45, float(cfg.temperature))
             payload = {
                 "model": tag,
                 "messages": messages,
-                "temperature": float(cfg.temperature),
-                "top_p": 0.9,
-                "presence_penalty": 1.5,
-                "repeat_penalty": 1.08,
-                "max_tokens": 4096,
+                "temperature": eff_temp,
+                "top_p": 0.95,
+                "top_k": 20,
+                "presence_penalty": 0.0,
+                "repeat_penalty": 1.05,
+                "max_tokens": 8192,
                 "stream": True,
-                "chat_template_kwargs": {"enable_thinking": False},
             }
-            t_sec = 180.0
+            t_sec = 240.0
         else:
             payload = {
                 "model": tag,
@@ -347,6 +352,32 @@ class GraphiteEngine:
         user_prompt: str,
         num_predict: int = 600,
     ) -> Tuple[str, bool]:
+        cloud = self._effective_cloud_runtime(cfg)
+        if cloud:
+            base_url, api_key, model_id = cloud
+            payload = {
+                "model": model_id,
+                "stream": False,
+                "temperature": 0.1,
+                "max_tokens": num_predict,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            try:
+                async with httpx.AsyncClient(timeout=25.0) as client:
+                    resp = await client.post(
+                        f"{base_url}/v1/chat/completions",
+                        json=payload,
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    )
+                    resp.raise_for_status()
+                    choices = resp.json().get("choices") or []
+                    content = (((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
+                    return content, True
+            except Exception:
+                return "", False
         tag, err = await self._resolve_runtime_tag(cfg)
         if err or not tag:
             return "", False
@@ -363,7 +394,7 @@ class GraphiteEngine:
             ],
         }
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
+            async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(f"{base_url}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
                 choices = resp.json().get("choices") or []

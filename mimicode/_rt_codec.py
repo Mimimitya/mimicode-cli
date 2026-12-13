@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import io
 import json
@@ -45,6 +46,116 @@ DEFAULT_ENGINE_URL = "http://127.0.0.1:11439"
 DEFAULT_VISION_URL = "http://127.0.0.1:11440"
 
 _VAULT_CACHE: Optional[Dict[str, Any]] = None
+_EXIT_HOOK_REGISTERED: bool = False
+_WIN_JOB_HANDLE: Optional[int] = None
+
+
+def _register_exit_hook() -> None:
+    global _EXIT_HOOK_REGISTERED
+    if not _EXIT_HOOK_REGISTERED:
+        atexit.register(stop_all_engine_processes)
+        _EXIT_HOOK_REGISTERED = True
+
+
+def _assign_to_win_job(pid: int) -> None:
+    """Binds a spawned mimiai-engine process to a Windows Job Object with KILL_ON_JOB_CLOSE
+    so closing the terminal window (even via [X] or crash) instantly frees all RAM/VRAM."""
+    global _WIN_JOB_HANDLE
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        if _WIN_JOB_HANDLE is None:
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetInformationJobObject.restype = ctypes.c_int
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _BASIC_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _EXT_LIMIT(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BASIC_LIMIT),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _EXT_LIMIT()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+            _WIN_JOB_HANDLE = int(job)
+
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+
+        hproc = k32.OpenProcess(0x0101, 0, int(pid))  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if hproc:
+            try:
+                k32.AssignProcessToJobObject(ctypes.c_void_p(_WIN_JOB_HANDLE), ctypes.c_void_p(hproc))
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(hproc))
+    except Exception:
+        pass
+
+
+def get_gpu_vram_gb() -> float:
+    """Detects primary GPU VRAM in GiB (zero external dependencies) to pick the fastest MoE offload profile."""
+    try:
+        if platform.system() == "Darwin" and ("arm" in platform.machine().lower() or "aarch64" in platform.machine().lower()):
+            return round(get_system_ram_gb() * 0.75, 1)
+        if shutil.which("nvidia-smi"):
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if res.returncode == 0:
+                vals = []
+                for ln in res.stdout.splitlines():
+                    s = ln.strip()
+                    if s.isdigit():
+                        vals.append(int(s))
+                if vals:
+                    return round(max(vals) / 1024.0, 1)
+    except Exception:
+        pass
+    return 0.0
 
 
 def _vault() -> Dict[str, Any]:
@@ -449,6 +560,19 @@ def verify_gguf_authenticity(model_path: Path, expected_tag: str = AUTHORIZED_TA
         return False
 
 
+def _get_loaded_model_id(url: str) -> Optional[str]:
+    base = url.rstrip("/")
+    try:
+        r = httpx.get(f"{base}/v1/models", timeout=1.5)
+        if r.status_code == 200:
+            items = r.json().get("data") or []
+            if items and isinstance(items[0], dict) and items[0].get("id"):
+                return str(items[0]["id"]).strip().lower()
+    except Exception:
+        pass
+    return None
+
+
 def _launch_engine_proc(
     engine_bin: Path,
     model_path: Path,
@@ -458,19 +582,25 @@ def _launch_engine_proc(
     mmproj_path: Optional[Path] = None,
     ctx_size: int = 8192,
     indium_mode: bool = False,
+    force_cpu_moe: bool = False,
 ) -> Tuple[bool, Optional[str]]:
     url = f"http://127.0.0.1:{port}"
     if is_engine_online(url):
-        return True, None
+        loaded = _get_loaded_model_id(url)
+        if not loaded or loaded == alias.strip().lower():
+            return True, None
+        stop_engine_process(port)
+        time.sleep(0.3)
     _ensure_windows_vc_dlls(engine_bin.parent)
 
     dev = (compute_device or "auto").strip().lower()
     ngl = "0" if dev == "cpu" else "99"
 
     if indium_mode:
-        # High-efficiency MoE + SSD/RAM mmap + 8-bit KV cache + MTP speculative decoding (depth 2)
+        # High-efficiency MoE + SSD/RAM mmap + 8-bit KV cache + single slot + concise reasoning
         ram_gb = get_system_ram_gb()
-        eff_ctx = 65536 if ram_gb >= 30.0 else 32768
+        vram_gb = get_gpu_vram_gb() if dev != "cpu" else 0.0
+        eff_ctx = 24576 if ram_gb >= 24.0 else 16384
         cmd = [
             str(engine_bin),
             "-m",
@@ -479,6 +609,8 @@ def _launch_engine_proc(
             "127.0.0.1",
             "--port",
             str(port),
+            "--parallel",
+            "1",
             "--ctx-size",
             str(eff_ctx),
             "--alias",
@@ -489,22 +621,25 @@ def _launch_engine_proc(
             "q8_0",
             "--flash-attn",
             "on",
-            "--spec-draft-n-max",
-            "2",
             "--fit",
             "on",
-            "--no-webui",
+            "--reasoning-format",
+            "auto",
+            "--reasoning-effort",
+            "low",
             "--reasoning-budget",
-            "0",
+            "384",
+            "--no-reasoning-preserve",
+            "--no-webui",
         ]
         if dev == "cpu":
             cmd.extend(["-ngl", "0", "--cpu-moe"])
-        elif ram_gb < 30.0:
-            # 16-30GB RAM / 8-16GB VRAM: keep active MoE layers hot in VRAM, stream experts via --moe-cache-mib + SSD mmap
-            cmd.extend(["-ngl", "99", "--cpu-moe", "--moe-cache-mib", "2048"])
-        else:
-            # 32GB+ RAM / 24GB+ VRAM: let --fit maximize VRAM layers while N-gram table stays on SSD/RAM via mmap
+        elif (not force_cpu_moe) and vram_gb >= 20.0:
+            # 20GB+ VRAM (RTX 3090/4090/5090, Mac 32GB+ Unified): full GPU offload
             cmd.extend(["-ngl", "99"])
+        else:
+            # 8-16GB VRAM (e.g. RTX 5060/4060/4070) or unknown: keep attention/KV hot in VRAM, stream MoE experts from RAM (~21+ tok/s, zero OOM)
+            cmd.extend(["-ngl", "99", "--cpu-moe"])
     else:
         cmd = [
             str(engine_bin),
@@ -514,6 +649,8 @@ def _launch_engine_proc(
             "127.0.0.1",
             "--port",
             str(port),
+            "--parallel",
+            "1",
             "--ctx-size",
             str(ctx_size),
             "--alias",
@@ -546,6 +683,8 @@ def _launch_engine_proc(
         if os.name == "nt":
             kwargs["creationflags"] = 0x08000000 | 0x00000200
         proc = subprocess.Popen(cmd, **kwargs)
+        _assign_to_win_job(proc.pid)
+        _register_exit_hook()
         _pid_file(port).write_text(str(proc.pid), encoding="utf-8")
     except Exception as exc:
         return False, f"Ошибка запуска MimiAI Engine: {_redact_text(str(exc))}"
@@ -577,13 +716,18 @@ def ensure_runtime_started(
     model_tag: str = AUTHORIZED_TAG,
 ) -> bool:
     """Starts mimiai-engine locally (100% offline once installed) for either Graphite 2.3 or Indium 2.5."""
+    use_indium = (model_tag or "").strip().lower().startswith(INDIUM_TAG) and is_indium_installed_local()
+    desired_alias = INDIUM_TAG if use_indium else AUTHORIZED_TAG
     if is_engine_online(runtime_url):
-        return True
+        loaded = _get_loaded_model_id(runtime_url)
+        if not loaded or loaded == desired_alias:
+            return True
+        stop_engine_process(_extract_port(runtime_url, 11439))
+        time.sleep(0.3)
     eng = get_engine_binary_path()
     if not eng.exists():
         return False
     port = _extract_port(runtime_url, 11439)
-    use_indium = (model_tag or "").strip().lower().startswith(INDIUM_TAG) and is_indium_installed_local()
     if use_indium:
         mod, _mod2 = get_indium_model_paths()
         ok, _err = _launch_engine_proc(
@@ -592,6 +736,11 @@ def ensure_runtime_started(
         if ok:
             return True
         if compute_device != "cpu":
+            ok_cm, _err_cm = _launch_engine_proc(
+                eng, mod, port=port, alias=INDIUM_TAG, compute_device=compute_device, indium_mode=True, force_cpu_moe=True
+            )
+            if ok_cm:
+                return True
             ok2, _err2 = _launch_engine_proc(
                 eng, mod, port=port, alias=INDIUM_TAG, compute_device="cpu", indium_mode=True
             )
@@ -672,6 +821,8 @@ def install_indium_weights_sync(
     if on_status:
         on_status(f"Запуск {INDIUM_DISPLAY_NAME}...")
     ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device=compute_device, indium_mode=True)
+    if not ok and compute_device != "cpu":
+        ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device=compute_device, indium_mode=True, force_cpu_moe=True)
     if not ok and compute_device != "cpu":
         ok, err = _launch_engine_proc(eng, p1, port=port, alias=INDIUM_TAG, compute_device="cpu", indium_mode=True)
     if not ok:

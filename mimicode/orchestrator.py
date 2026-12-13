@@ -130,7 +130,7 @@ class AgentOrchestrator:
     ) -> str:
         active_label = self.engine.get_display_name(cfg) if hasattr(self.engine, "get_display_name") else MODEL_DISPLAY_NAME
         is_indium = self.engine.is_indium_active(cfg) if hasattr(self.engine, "is_indium_active") else False
-        is_local_small = (self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False) and not is_indium
+        is_local_small = (self.engine.is_local_mode(cfg) if hasattr(self.engine, "is_local_mode") else False) and not is_indium
         if is_local_small:
             return self._build_local_system_prompt(cfg, nonce, user_message, plan_mode, active_label, extra_system=extra_system)
         identity = (
@@ -170,7 +170,8 @@ class AgentOrchestrator:
             builtin_style = PACKAGE_DIR / "builtin_skills" / "design-taste-frontend.md"
             if builtin_style.exists():
                 style_text = builtin_style.read_text(encoding="utf-8", errors="replace")
-                extras.append(f"[AUTO-LOADED MANDATORY WEBSITE STYLE SKILL]\n{style_text[:10000]}")
+                style_cap = 6000 if is_indium else 10000
+                extras.append(f"[AUTO-LOADED MANDATORY WEBSITE STYLE SKILL]\n{style_text[:style_cap]}")
 
         mentioned_mcp = self.mcp.resolve_mentions(user_message)
         mcp_servers = mentioned_mcp if mentioned_mcp else list(self.mcp.servers.values())
@@ -275,7 +276,7 @@ class AgentOrchestrator:
 
         nonce = generate_nonce()
         is_indium = self.engine.is_indium_active(cfg) if hasattr(self.engine, "is_indium_active") else False
-        is_local = (self.engine.is_local_mode() if hasattr(self.engine, "is_local_mode") else False) and not is_indium
+        is_local = (self.engine.is_local_mode(cfg) if hasattr(self.engine, "is_local_mode") else False) and not is_indium
         system_prompt = self._build_system_prompt(cfg, nonce, clean, plan_mode, extra_system=extra_system)
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         if prior_history:
@@ -524,7 +525,7 @@ class AgentOrchestrator:
             messages.append({"role": "user", "content": "\n\n".join(tool_results) if tool_results else "[SYSTEM: Продолжай выполнение задачи.]"})
 
         self.context_store.append_task_record_zero_cost(clean, final_comment, all_modified)
-        await self.context_store.maybe_compress_background(cfg)
+        asyncio.create_task(self.context_store.maybe_compress_background(cfg))
 
         answer = final_answer
         if not answer:

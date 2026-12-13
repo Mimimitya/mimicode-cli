@@ -280,7 +280,10 @@ class WorkspaceTools:
             return {"ok": True, "status": "pending_approval", "patch": patch.to_public_dict(), "patch_obj": patch}
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        asyncio.create_task(self.context_store.index_file_async(cfg, rel, content))
+        if explanation and explanation.strip():
+            self.context_store.update_file_description(rel, explanation.strip()[:220])
+        else:
+            asyncio.create_task(self.context_store.index_file_async(cfg, rel, content))
         return {"ok": True, "status": "applied", "file": rel, "bytes": target.stat().st_size, "explanation": explanation, "diff": diff_text}
 
     async def wait_for_patch_decision(self, patch: PendingPatch, timeout: float = 300.0) -> PendingPatch:

@@ -15,6 +15,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 
 from . import MODEL_DISPLAY_NAME, __version__
+from ._rt_codec import stop_all_engine_processes
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
 from .context_store import ContextStore
 from .engine import GraphiteEngine
@@ -358,7 +359,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         session.interactive_config()
         return
     if len(tokens) == 1 and tokens[0] == "doctor":
-        asyncio.run(session.run_doctor())
+        try:
+            asyncio.run(session.run_doctor())
+        finally:
+            stop_all_engine_processes()
         return
     if len(tokens) == 1 and tokens[0] == "remote":
         from .remote import run_remote_host
@@ -372,7 +376,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     if len(tokens) == 1 and tokens[0] == "update":
         from .updater import apply_incremental_update
 
-        res = asyncio.run(apply_incremental_update())
+        try:
+            res = asyncio.run(apply_incremental_update())
+        finally:
+            stop_all_engine_processes()
         if res.get("ok"):
             console.print(f"[white]{res.get('message')}[/white]")
             if res.get("added"):
@@ -385,17 +392,23 @@ def main(argv: Optional[List[str]] = None) -> None:
             console.print(f"[red]{res.get('error')}[/red]")
         return
     if tokens:
-        asyncio.run(session.execute_prompt(" ".join(tokens)))
+        try:
+            asyncio.run(session.execute_prompt(" ".join(tokens)))
+        finally:
+            stop_all_engine_processes()
         return
 
     # Default `mimi`: launch fullscreen TUI (hides raw terminal) with Folder Picker screen first
     from .tui import run_tui
 
-    run_tui(
-        workspace_dir=args.workspace_dir,
-        skip_picker=bool(args.workspace_dir),
-        permission=perm,
-    )
+    try:
+        run_tui(
+            workspace_dir=args.workspace_dir,
+            skip_picker=bool(args.workspace_dir),
+            permission=perm,
+        )
+    finally:
+        stop_all_engine_processes()
 
 
 if __name__ == "__main__":

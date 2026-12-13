@@ -32,6 +32,7 @@ from ._rt_codec import (
     is_indium_eligible,
     is_indium_installed_local,
     restart_engine_for_device,
+    stop_all_engine_processes,
 )
 from .chat_store import ChatSession, ChatStore
 from .config import CLIConfig, THEME_STYLES, load_config, save_config
@@ -1876,6 +1877,9 @@ class MimiTUIApp(App):
         self.query_one("#top-logo", Static).update(build_mimiai_banner(accent))
         self.query_one("#top-meta", Static).update(self._meta_text())
 
+    def on_unmount(self) -> None:
+        stop_all_engine_processes()
+
     def on_mount(self) -> None:
         self._ac_tokens: List[str] = []
         self._ac_prefix_start: int = 0
@@ -3156,4 +3160,7 @@ class MimiTUIApp(App):
 
 def run_tui(workspace_dir: Optional[str] = None, skip_picker: bool = False, permission: Optional[str] = None) -> None:
     app = MimiTUIApp(initial_dir=workspace_dir, skip_picker=skip_picker, permission=permission)
-    app.run()
+    try:
+        app.run()
+    finally:
+        stop_all_engine_processes()

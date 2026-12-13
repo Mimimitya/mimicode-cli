@@ -91,9 +91,12 @@ class ContextStore:
         async with self._lock:
             if self.token_count() <= cfg.max_context_tokens:
                 return False
-            new_dec, new_hist = await self.engine.compress_context(
-                cfg, list(self.data.get("history", [])), list(self.data.get("decisions", []))
-            )
+            try:
+                new_dec, new_hist = await self.engine.compress_context(
+                    cfg, list(self.data.get("history", [])), list(self.data.get("decisions", []))
+                )
+            except Exception:
+                return False
             self.data["decisions"] = new_dec
             self.data["history"] = new_hist
             self.data["last_compressed_at"] = time.time()
