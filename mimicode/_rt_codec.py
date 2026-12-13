@@ -81,6 +81,22 @@ def get_engine_binary_path() -> Path:
     return get_engine_dir() / exe
 
 
+def is_engine_installed() -> bool:
+    """Checks whether mimiai-engine and its shared runtime libraries are already installed."""
+    eng = get_engine_binary_path()
+    if not eng.exists() or eng.stat().st_size < 4096:
+        return False
+    if eng.stat().st_size >= 1_000_000:
+        return True
+    # Shared-DLL builds use a ~10KB launcher binary alongside multi-MB runtime libraries
+    lib_bytes = sum(
+        p.stat().st_size
+        for p in eng.parent.iterdir()
+        if p.is_file() and (p.name.lower().endswith((".dll", ".dylib")) or ".so" in p.name.lower())
+    )
+    return lib_bytes >= 5_000_000
+
+
 def get_graphite_model_path() -> Path:
     return get_models_dir() / "mimiai-graphite-2.3.gguf"
 
@@ -182,18 +198,29 @@ def is_engine_online(url: str) -> bool:
 
 def stop_engine_process(port: int = 11439) -> None:
     pf = _pid_file(port)
-    if not pf.exists():
-        return
+    if pf.exists():
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=5, check=False)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            pf.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def stop_all_engine_processes() -> None:
+    stop_engine_process(11439)
+    stop_engine_process(11440)
     try:
-        pid = int(pf.read_text(encoding="utf-8").strip())
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=5, check=False)
+            subprocess.run(["taskkill", "/IM", "mimiai-engine.exe", "/F"], capture_output=True, timeout=5, check=False)
         else:
-            os.kill(pid, signal.SIGTERM)
-    except Exception:
-        pass
-    try:
-        pf.unlink(missing_ok=True)
+            subprocess.run(["pkill", "-f", "mimiai-engine"], capture_output=True, timeout=5, check=False)
     except Exception:
         pass
 
@@ -313,7 +340,7 @@ def install_engine_binary_sync(
 ) -> Tuple[Optional[Path], Optional[str]]:
     """Downloads the compact ~35MB native inference binary and installs it strictly as mimiai-engine."""
     target_bin = get_engine_binary_path()
-    if target_bin.exists() and target_bin.stat().st_size > 500_000 and not force:
+    if is_engine_installed() and not force:
         return target_bin, None
 
     v = _vault()
@@ -358,6 +385,10 @@ def install_engine_binary_sync(
             with tarfile.open(tmp_arc, "r:*") as tf:
                 tf.extractall(stage_dir)
 
+        # Stop ALL running engine processes BEFORE copying DLLs or EXE (prevents WinError 32 file-in-use)
+        stop_all_engine_processes()
+        time.sleep(0.5)
+
         # Locate server binary inside extracted tree and copy ONLY it (renamed to mimiai-engine) + shared libs
         srv_found: Optional[Path] = None
         for p in stage_dir.rglob("*"):
@@ -367,15 +398,16 @@ def install_engine_binary_sync(
             if low == srv_src_name.lower():
                 srv_found = p
             elif low.endswith((".dll", ".dylib")) or ".so" in low:
-                shutil.copy2(p, eng_dir / p.name)
+                dst = eng_dir / p.name
+                try:
+                    shutil.copy2(p, dst)
+                except PermissionError:
+                    if not dst.exists():
+                        raise
 
         if not srv_found:
             return None, "Исполняемый модуль движка не найден в пакете."
 
-        # Stop any running process before replacing binary
-        stop_engine_process(11439)
-        stop_engine_process(11440)
-        time.sleep(0.3)
         shutil.copy2(srv_found, target_bin)
         if os.name != "nt":
             target_bin.chmod(0o755)
@@ -597,7 +629,7 @@ def install_indium_weights_sync(
     picking the optimal quantization profile automatically for 16-30GB vs 32GB+ RAM machines.
     """
     eng = get_engine_binary_path()
-    if not (eng.exists() and eng.stat().st_size > 500_000):
+    if not is_engine_installed():
         eng_path, err = install_engine_binary_sync(on_status=on_status, cpu_only=(compute_device == "cpu"))
         if not eng_path:
             return {"ok": False, "error": err or "Не удалось установить MimiAI Engine."}
@@ -665,10 +697,10 @@ def ensure_graphite_weights_sync(
     """
     eng = get_engine_binary_path()
     mod = get_graphite_model_path()
-    already = eng.exists() and eng.stat().st_size > 500_000 and mod.exists() and mod.stat().st_size > 400_000_000
+    already = is_engine_installed() and mod.exists() and mod.stat().st_size > 400_000_000
 
     # 1. Install mimiai-engine (~35 MB) if missing
-    if not (eng.exists() and eng.stat().st_size > 500_000):
+    if not is_engine_installed():
         eng_path, err = install_engine_binary_sync(on_status=on_status, cpu_only=(compute_device == "cpu"))
         if not eng_path:
             return {"ok": False, "error": err or "Не удалось установить MimiAI Engine."}
@@ -739,7 +771,7 @@ def install_vision_weights_sync(
 ) -> Dict[str, Any]:
     """Downloads optional MimiAI Vision 1-o weights + projector locally (~2.8 GB total, resumable)."""
     eng = get_engine_binary_path()
-    if not (eng.exists() and eng.stat().st_size > 500_000):
+    if not is_engine_installed():
         eng_path, err = install_engine_binary_sync(on_status=on_status)
         if not eng_path:
             return {"ok": False, "error": err or "Не удалось установить MimiAI Engine."}
