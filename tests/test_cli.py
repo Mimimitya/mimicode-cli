@@ -243,7 +243,7 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             await pilot.pause()
 
             # Test Ctrl+V clipboard image attachment banner & Escape clear
-            fake_img = tmp_dir / "shot.png"
+            fake_img = tmp_path / "shot.png"
             fake_img.write_bytes(b"\x89PNG\r\n\x1a\n")
             inp.post_message(ChatTextArea.ImagePasted(inp, fake_img, 1280, 720))
             await pilot.pause()
