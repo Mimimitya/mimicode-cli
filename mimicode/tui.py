@@ -115,8 +115,8 @@ SLASH_COMMANDS: List[Tuple[str, str]] = [
     ("/chat", "Открыть живой чат команды агентов (доступно в работе)"),
     ("/remote", "Подключить удалённый VPS/VDS: /remote <код> или /remote off"),
     ("/vision", "Запустить MimiAI Vision 1-o (/vision <цель>, /vision install|on|off)"),
-    ("/model", "Переключить модель (graphite / indium) или установить Indium 2.5"),
-    ("/indium", "Установить / активировать флагман MimiAI Indium 2.5 (от 16 ГБ RAM)"),
+    ("/model", "Выбрать активную модель (стрелками или мышью)"),
+    ("/indium", "Установить / активировать MimiAI Indium 2.5"),
     ("/permissions", "Разрешения на правки файлов (auto / ask)"),
     ("/update", "Обновление CLI (/update или /update indium для установки Indium 2.5)"),
     ("/chats", "Список актуальных чатов (продолжить общение)"),
@@ -1193,9 +1193,9 @@ class SettingsModal(ModalScreen[bool]):
                 )
             with Horizontal(classes="set-row"):
                 yield Static("Активная модель", classes="set-label")
-                model_opts = [("MimiAI Graphite 2.3 (быстрая)", AUTHORIZED_TAG)]
+                model_opts = [(MODEL_DISPLAY_NAME, AUTHORIZED_TAG)]
                 if is_indium_installed_local():
-                    model_opts.append((f"{INDIUM_DISPLAY_NAME} (флагман 16GB+ RAM)", INDIUM_TAG))
+                    model_opts.append((INDIUM_DISPLAY_NAME, INDIUM_TAG))
                 cur_mod = self.cfg.runtime_model if any(v == self.cfg.runtime_model for _, v in model_opts) else AUTHORIZED_TAG
                 yield Select(
                     model_opts,
@@ -1417,6 +1417,90 @@ class IndiumSetupModal(ModalScreen[Optional[str]]):
     @on(Button.Pressed, "#ind-skip")
     def _on_skip(self) -> None:
         self.dismiss("skip")
+
+
+class ModelPickerModal(ModalScreen[Optional[str]]):
+    """Interactive model selector controlled with Up/Down + Enter or mouse click."""
+
+    CSS = """
+    ModelPickerModal {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.80);
+    }
+    #mod-box {
+        width: 64;
+        height: auto;
+        background: #141418;
+        padding: 2 3;
+    }
+    #mod-title {
+        color: #FFFFFF;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #mod-hint {
+        color: #71717A;
+        margin-bottom: 1;
+    }
+    #mod-list {
+        height: auto;
+        max-height: 10;
+        background: #1A1A20;
+        color: #FFFFFF;
+        border: none;
+        margin-bottom: 1;
+    }
+    #mod-actions {
+        height: 3;
+        align: left middle;
+    }
+    #mod-cancel {
+        background: #232329;
+        color: #FFFFFF;
+        border: none;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Закрыть")]
+
+    def __init__(self, current_tag: str) -> None:
+        super().__init__()
+        self.current_tag = (current_tag or AUTHORIZED_TAG).strip().lower()
+        self._tags: List[str] = [AUTHORIZED_TAG, INDIUM_TAG]
+
+    def compose(self) -> ComposeResult:
+        ind_installed = is_indium_installed_local()
+        g_mark = "● " if self.current_tag.startswith(AUTHORIZED_TAG) else "  "
+        i_mark = "● " if self.current_tag.startswith(INDIUM_TAG) else "  "
+        i_suffix = "" if ind_installed else "  ·  установить"
+        with Vertical(id="mod-box"):
+            yield Static("Выбор модели", id="mod-title")
+            yield Static("↑/↓ + Enter или клик мышью  ·  Esc — закрыть", id="mod-hint")
+            yield OptionList(
+                Option(f"{g_mark}{MODEL_DISPLAY_NAME}", id=AUTHORIZED_TAG),
+                Option(f"{i_mark}{INDIUM_DISPLAY_NAME}{i_suffix}", id=INDIUM_TAG),
+                id="mod-list",
+            )
+            with Horizontal(id="mod-actions"):
+                yield Button("Отмена", id="mod-cancel")
+
+    def on_mount(self) -> None:
+        ol = self.query_one("#mod-list", OptionList)
+        ol.highlighted = 1 if self.current_tag.startswith(INDIUM_TAG) else 0
+        ol.focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#mod-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(OptionList.OptionSelected, "#mod-list")
+    def _on_selected(self, event: OptionList.OptionSelected) -> None:
+        idx = event.option_index
+        if 0 <= idx < len(self._tags):
+            self.dismiss(self._tags[idx])
 
 
 class MimiTUIApp(App):
@@ -2233,7 +2317,7 @@ class MimiTUIApp(App):
         if cmd == "/new":
             self._start_new_chat()
             return
-        if cmd in ("/indium", "/model"):
+        if cmd in ("/indium", "/model") or (cmd == "model" and len(parts) == 1):
             arg = parts[1].lower() if len(parts) >= 2 else ""
             scroll = self.query_one("#chat-scroll", VerticalScroll)
             if cmd == "/indium" and arg in ("", "install"):
@@ -2242,7 +2326,7 @@ class MimiTUIApp(App):
                     self.cfg.model_display_name = INDIUM_DISPLAY_NAME
                     save_config(self.cfg)
                     self._restart_engine_bg()
-                    scroll.mount(Static(f"Активирована флагманская модель {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
+                    scroll.mount(Static(f"Активирована модель {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
                     scroll.scroll_end(animate=False)
                 else:
                     self._install_indium_bg()
@@ -2255,7 +2339,7 @@ class MimiTUIApp(App):
                 self.cfg.model_display_name = INDIUM_DISPLAY_NAME
                 save_config(self.cfg)
                 self._restart_engine_bg()
-                scroll.mount(Static(f"Модель переключена на {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
+                scroll.mount(Static(f"Активная модель: {INDIUM_DISPLAY_NAME}.", classes="msg-sys"))
                 scroll.scroll_end(animate=False)
                 return
             if arg in ("graphite", "graphite2.3", "2.3"):
@@ -2263,19 +2347,28 @@ class MimiTUIApp(App):
                 self.cfg.model_display_name = MODEL_DISPLAY_NAME
                 save_config(self.cfg)
                 self._restart_engine_bg()
-                scroll.mount(Static(f"Модель переключена на {MODEL_DISPLAY_NAME}.", classes="msg-sys"))
+                scroll.mount(Static(f"Активная модель: {MODEL_DISPLAY_NAME}.", classes="msg-sys"))
                 scroll.scroll_end(animate=False)
                 return
-            ind_st = "установлена" if is_indium_installed_local() else f"не установлена (RAM: {get_system_ram_gb():.0f} ГБ · поставить: /update indium)"
-            scroll.mount(
-                Static(
-                    f"Активная модель: {self.engine.get_display_name(self.cfg)}\n"
-                    f"• /model graphite — {MODEL_DISPLAY_NAME} (лёгкая, ~1.2 ГБ)\n"
-                    f"• /model indium   — {INDIUM_DISPLAY_NAME} ({ind_st})",
-                    classes="msg-sys",
-                )
-            )
-            scroll.scroll_end(animate=False)
+
+            def _after_model_pick(picked: Optional[str]) -> None:
+                if not picked:
+                    return
+                if picked == INDIUM_TAG:
+                    if not is_indium_installed_local():
+                        self._install_indium_bg()
+                        return
+                    self.cfg.runtime_model = INDIUM_TAG
+                    self.cfg.model_display_name = INDIUM_DISPLAY_NAME
+                else:
+                    self.cfg.runtime_model = AUTHORIZED_TAG
+                    self.cfg.model_display_name = MODEL_DISPLAY_NAME
+                save_config(self.cfg)
+                self._restart_engine_bg()
+                scroll.mount(Static(f"Активная модель: {self.cfg.model_display_name}.", classes="msg-sys"))
+                scroll.scroll_end(animate=False)
+
+            self.push_screen(ModelPickerModal(self.cfg.runtime_model), _after_model_pick)
             return
         if cmd == "/config" and not (len(parts) >= 4 and parts[1].lower() == "set"):
             prev_dev = self.cfg.compute_device

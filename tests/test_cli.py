@@ -232,6 +232,16 @@ def test_tui_fullscreen_and_picker(tmp_path: Path) -> None:
             await pilot.pause()
             assert app._busy is False
 
+            # Test /model and model open interactive ModelPickerModal (arrow/mouse selector)
+            from mimicode.tui import ModelPickerModal
+
+            inp.text = "/model"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelPickerModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
     asyncio.run(run())
 
 
