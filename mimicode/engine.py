@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
@@ -21,12 +19,11 @@ from ._rt_codec import (
     get_graphite_model_path,
     get_indium_model_paths,
     is_authorized_tag,
-    is_engine_online,
     is_indium_installed_local,
     verify_gguf_authenticity,
     verify_runtime_integrity_async,
 )
-from .config import CLIConfig, PACKAGE_DIR
+from .config import CLIConfig
 
 
 def estimate_tokens(text: str) -> int:
@@ -44,49 +41,11 @@ class StreamChunk:
     error: Optional[str] = None
 
 
-def _resolve_cloud_runtime() -> Optional[Tuple[str, str, str]]:
-    """
-    Checks for an existing local Mimiai desktop/cloud runtime config on this machine
-    (never bundled or committed) so CLI matches GUI intelligence 1-to-1 when configured.
-    Set MIMICODE_FORCE_LOCAL=1 to force local built-in MimiAI Engine mode.
-    """
-    if os.environ.get("MIMICODE_FORCE_LOCAL", "").strip().lower() in ("1", "true", "yes"):
-        return None
-    env_url = os.environ.get("MIMICODE_API_URL", "").strip()
-    env_key = os.environ.get("MIMICODE_API_KEY", "").strip()
-    env_model = os.environ.get("MIMICODE_API_MODEL", "").strip()
-    if env_url and env_key:
-        return env_url.rstrip("/"), env_key, env_model or "chat"
-
-    candidates = [
-        Path.home() / ".mimicode" / "cloud.json",
-        PACKAGE_DIR.parent.parent / "agent_platform" / ".mimiai_state" / "config.json",
-    ]
-    for p in candidates:
-        if not p.exists():
-            continue
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            key = ""
-            url = ""
-            for k, v in raw.items():
-                kl = k.lower()
-                if kl.endswith("api_key") and isinstance(v, str) and v.strip():
-                    key = v.strip()
-                elif kl.endswith("base_url") and isinstance(v, str) and v.strip() and "127.0.0.1" not in v and "localhost" not in v:
-                    url = v.strip()
-            if key and url:
-                model_id = str(raw.get("api_model") or (url.split("//")[-1].split(".")[1] + "-chat"))
-                return url.rstrip("/"), key, model_id
-        except Exception:
-            continue
-    return None
-
-
 class GraphiteEngine:
     """
-    Execution engine for MimiAI Graphite 2.3.
-    - Runs 100% offline via built-in native MimiAI Engine (`mimiai-engine` + `mimiai-graphite-2.3.gguf`).
+    100% local offline execution engine for MimiAI Graphite 2.3 and MimiAI Indium 2.5.
+    - Runs strictly locally via built-in native MimiAI Engine (`mimiai-engine` + local GGUF weights).
+    - Zero external cloud APIs or third-party endpoints.
     - Supports GPU (VRAM) / CPU (RAM) compute selection via /config.
     - Verifies model authenticity and strips official branding if a third-party model is substituted.
     """
@@ -95,18 +54,10 @@ class GraphiteEngine:
         self._resolved_tag: Optional[str] = None
         self.is_authentic: bool = True
 
-    def _effective_cloud_runtime(self, cfg: Optional[CLIConfig] = None) -> Optional[Tuple[str, str, str]]:
-        """When user explicitly selects MimiAI Indium 2.5 (installed locally), ALWAYS run the real local 35B engine."""
-        if cfg is not None and self.is_indium_active(cfg):
-            return None
-        return _resolve_cloud_runtime()
-
     def is_local_mode(self, cfg: Optional[CLIConfig] = None) -> bool:
-        return self._effective_cloud_runtime(cfg) is None
+        return True
 
     def get_display_name(self, cfg: CLIConfig) -> str:
-        if self._effective_cloud_runtime(cfg):
-            return display_name_for_tag(cfg.runtime_model) if is_authorized_tag(cfg.runtime_model) else MODEL_DISPLAY_NAME
         if not self.is_authentic or not is_authorized_tag(cfg.runtime_model):
             return FALLBACK_LABEL
         return display_name_for_tag(cfg.runtime_model)
@@ -171,21 +122,7 @@ class GraphiteEngine:
         return chosen, None
 
     async def check_health(self, cfg: CLIConfig) -> Dict[str, Any]:
-        cloud = self._effective_cloud_runtime(cfg)
-        if cloud:
-            self.is_authentic = True
-            lbl = self.get_display_name(cfg)
-            cfg.model_display_name = lbl
-            return {
-                "online": True,
-                "ready": True,
-                "authentic": True,
-                "model_name": lbl,
-                "compute_device": cfg.compute_device,
-                "runtime_url": cfg.runtime_url.rstrip("/"),
-                "error": None,
-            }
-        # Fast non-downloading health check first (100% offline)
+        # Fast non-downloading health check (100% offline local engine)
         online = await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device, 35.0, cfg.runtime_model)
         if online:
             if self.is_indium_active(cfg):
@@ -207,8 +144,6 @@ class GraphiteEngine:
 
     async def warmup_model(self, cfg: CLIConfig) -> bool:
         """Starts built-in mimiai-engine in background so active model is warm in GPU/RAM (100% offline once installed)."""
-        if self._effective_cloud_runtime(cfg):
-            return True
         return await asyncio.to_thread(ensure_runtime_started, cfg.runtime_url, cfg.compute_device, 35.0, cfg.runtime_model)
 
     async def _stream_sse_chat(
@@ -283,21 +218,6 @@ class GraphiteEngine:
         cfg: CLIConfig,
         messages: List[Dict[str, str]],
     ) -> AsyncGenerator[StreamChunk, None]:
-        cloud = self._effective_cloud_runtime(cfg)
-        if cloud:
-            base_url, api_key, model_id = cloud
-            payload = {
-                "model": model_id,
-                "messages": messages,
-                "temperature": float(cfg.temperature),
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-            async for ch in self._stream_sse_chat(f"{base_url}/v1/chat/completions", payload, headers, MODEL_DISPLAY_NAME, timeout_sec=120.0):
-                yield ch
-            return
-
         tag, err = await self._resolve_runtime_tag(cfg)
         if err or not tag:
             yield StreamChunk(done=True, error=err or f"Ошибка запуска {MODEL_DISPLAY_NAME}")
@@ -352,32 +272,6 @@ class GraphiteEngine:
         user_prompt: str,
         num_predict: int = 600,
     ) -> Tuple[str, bool]:
-        cloud = self._effective_cloud_runtime(cfg)
-        if cloud:
-            base_url, api_key, model_id = cloud
-            payload = {
-                "model": model_id,
-                "stream": False,
-                "temperature": 0.1,
-                "max_tokens": num_predict,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            }
-            try:
-                async with httpx.AsyncClient(timeout=25.0) as client:
-                    resp = await client.post(
-                        f"{base_url}/v1/chat/completions",
-                        json=payload,
-                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    )
-                    resp.raise_for_status()
-                    choices = resp.json().get("choices") or []
-                    content = (((choices[0].get("message") or {}).get("content") or "") if choices else "").strip()
-                    return content, True
-            except Exception:
-                return "", False
         tag, err = await self._resolve_runtime_tag(cfg)
         if err or not tag:
             return "", False

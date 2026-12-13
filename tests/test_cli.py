@@ -73,11 +73,11 @@ def test_config_customization() -> None:
     assert verify_model_details("mimiai-graphite-2.3", {"details": {"family": "llama", "parameter_size": "8B"}}) is False
 
     eng = GraphiteEngine()
+    assert eng.is_local_mode(cfg) is True
+    assert "agent_platform" not in (ROOT / "mimicode" / "engine.py").read_text(encoding="utf-8")
     eng.is_authentic = False
     bad_cfg = CLIConfig(runtime_model="llama3:8b")
-    assert eng.get_display_name(bad_cfg) in (FALLBACK_LABEL, MODEL_DISPLAY_NAME)
-    if not eng.is_authentic:
-        assert eng.get_display_name(CLIConfig(runtime_model="llama3:8b")) in (FALLBACK_LABEL, MODEL_DISPLAY_NAME)
+    assert eng.get_display_name(bad_cfg) == FALLBACK_LABEL
 
 
 def test_parser_and_tools(tmp_path: Path) -> None:
